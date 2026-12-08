@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.5.0
+// @version      1.6.0
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
-// @description  Guarda e retoma rascunhos da Nova Visita, recupera unidades offline e mostra fotos e apontamentos pendentes, tira fotos da câmera em alta resolução. Permite escolher o horário de início e abre o Novo Agendamento em modal. Prepara o offline e direciona o login para o cliente.
+// @description  Guarda e retoma rascunhos da Nova Visita, já escolhe o Relatório de Atendimento Técnico - Saúde, recupera unidades offline, amplia as fotos ao tocar na miniatura, mostra apontamentos pendentes e tira fotos da câmera em alta resolução. Permite escolher o horário de início, abre o Novo Agendamento em modal, prepara o offline e direciona o login para o cliente.
 // @match        https://vortexom30.replit.app/*
 // @run-at       document-start
 // @grant        none
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.5.0';
+  const VERSAO = '1.6.0';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -70,8 +70,6 @@
   const CHAVE = 'novaVisitaDraft_v1';
   const LEGADO = 'vxRascunhoPersistente_v1';
   const PENDENTES = 'vxApontamentosPendentes_v1';
-  const FOTOS_LEVES = 'vxFotosLeves_v1';
-  const CAMERA_ALTA = 'vxCameraAlta_v1';
   const ATIVO = 'vt_active_cliente_id';
   const DIA = 86400000;
   const ss = window.sessionStorage;
@@ -506,14 +504,12 @@
   // A câmera do app abre com getUserMedia({video:{facingMode}}) sem resolução: o navegador
   // entrega 640×480 e a foto é um quadro desse vídeo. Pedimos uma resolução maior (ideal,
   // o aparelho entrega o que puder); a compressão do app ainda limita a foto a 1600 px.
-  // Ligado por padrão; "0" em vxCameraAlta_v1 desliga.
   const midia = navigator.mediaDevices;
   const getUserMediaNativo = midia?.getUserMedia;
   if (getUserMediaNativo) {
     midia.getUserMedia = function (restricoes) {
       const video = restricoes?.video;
-      if (video && typeof video === 'object' && video.width == null && video.height == null &&
-          getItem.call(ls, CAMERA_ALTA) !== '0') {
+      if (video && typeof video === 'object' && video.width == null && video.height == null) {
         const alta = { ...restricoes, video: { ...video, width: { ideal: 1920 }, height: { ideal: 1440 } } };
         return getUserMediaNativo.call(this, alta).catch((erro) => {
           if (erro?.name === 'OverconstrainedError') return getUserMediaNativo.call(this, restricoes);
@@ -524,22 +520,6 @@
     };
   }
 
-  const toDataURL = HTMLCanvasElement.prototype.toDataURL;
-  HTMLCanvasElement.prototype.toDataURL = function (tipo, qualidade) {
-    // A compressão do app (dhe no bundle de 08/12) usa JPEG 0.7 com lado máx. 1600; a captura
-    // inicial da câmera usa 0.92 e assinaturas usam PNG. Sem checar a pilha: o nome muda a cada build.
-    if (tipo !== 'image/jpeg' || qualidade !== 0.7 || Math.max(this.width, this.height) > 1600 ||
-        getItem.call(ls, FOTOS_LEVES) !== '1') return toDataURL.apply(this, arguments);
-    const escala = 1280 / Math.max(this.width, this.height);
-    if (escala >= 1) return toDataURL.call(this, tipo, 0.6);
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(this.width * escala));
-    canvas.height = Math.max(1, Math.round(this.height * escala));
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return toDataURL.apply(this, arguments);
-    ctx.drawImage(this, 0, 0, canvas.width, canvas.height);
-    return toDataURL.call(canvas, tipo, 0.6);
-  };
 
   // ── 2. Offline ────────────────────────────────────────────────────────────
   // O app só registra /sw.js num listener de "load" que ele adiciona depois de
@@ -627,22 +607,7 @@
     linhaRascunho.after(ajustar);
     const link = linkLista('Rascunhos (0)', 'block text-xs font-medium text-primary hover:underline');
     link.dataset.vx = 'lista-nuvem';
-    const opcao = elemento('label', 'flex items-center gap-2 text-xs mt-2 cursor-pointer');
-    const interruptor = elemento('input');
-    interruptor.type = 'checkbox';
-    interruptor.setAttribute('role', 'switch');
-    interruptor.checked = getItem.call(ls, FOTOS_LEVES) === '1';
-    interruptor.addEventListener('change', () => setItem.call(ls, FOTOS_LEVES, interruptor.checked ? '1' : '0'));
-    opcao.append(interruptor, 'Fotos mais leves');
-    const opcaoCamera = elemento('label', 'flex items-center gap-2 text-xs mt-1 cursor-pointer');
-    const camera = elemento('input');
-    camera.type = 'checkbox';
-    camera.setAttribute('role', 'switch');
-    camera.dataset.vx = 'camera-alta';
-    camera.checked = getItem.call(ls, CAMERA_ALTA) !== '0';
-    camera.addEventListener('change', () => setItem.call(ls, CAMERA_ALTA, camera.checked ? '1' : '0'));
-    opcaoCamera.append(camera, 'Câmera em alta resolução');
-    ajustar.after(link, opcao, opcaoCamera);
+    ajustar.after(link);
     const linhaOffline = caixa.querySelector('[data-vx="offline"]');
     linhaOffline.textContent = 'Offline: verificando…';
     textoOffline().then((t) => { linhaOffline.textContent = t; });
@@ -1034,7 +999,7 @@
     telaAberta = null;
   }
 
-  function verFotos(d, modelo, podeRemover) {
+  function verFotos(d, modelo, podeRemover, inicio) {
     const grupos = agruparFotos(d, modelo);
     const fotos = grupos.flatMap(({ fotos }) => fotos);
     if (!fotos.length) return;
@@ -1128,6 +1093,7 @@
       toque = null;
     }, { passive: true });
     renderizar();
+    if (inicio) navegar(fotos.indexOf(inicio));
   }
 
   const criticidades = {
@@ -1179,9 +1145,8 @@
 
   function montarPilulas(d) {
     const main = naVisita() && document.querySelector(seletorMain);
-    const n = agruparFotos(d).reduce((soma, grupo) => soma + grupo.fotos.length, 0);
     const pendentes = pendentesDaUnidade(d?.unidade).itens.length;
-    if (!main || (!n && !pendentes)) {
+    if (!main || !pendentes) {
       pilulas?.remove();
       pilulas = null;
       document.querySelector('[data-vx-pilulas]')?.removeAttribute('data-vx-pilulas');
@@ -1190,27 +1155,64 @@
     if (!pilulas?.isConnected) {
       pilulas = elemento('div', 'flex flex-wrap justify-end gap-2');
       pilulas.id = 'vx-pilulas';
-      const fotos = botao('', acaoClasse + 'rounded-full border bg-background shadow-sm', async () => {
-        const d = lerRascunho();
-        if (!d) return;
-        const modelos = await modelosGuardados();
-        if (naVisita()) verFotos(d, modeloDaFicha(modelos, d), true);
-      });
-      fotos.dataset.testid = 'vx-fotos';
       const alertas = botao('', acaoClasse + 'rounded-full border border-amber-500 bg-background text-amber-700 dark:text-amber-400 shadow-sm', mostrarPendentes);
       alertas.dataset.testid = 'vx-pendentes';
-      pilulas.append(fotos, alertas);
+      pilulas.append(alertas);
       document.body.append(pilulas);
     }
     main.setAttribute('data-vx-pilulas', '');
-    pilulas.firstElementChild.hidden = !n;
-    pilulas.lastElementChild.hidden = !pendentes;
-    atualizarTexto(pilulas.firstElementChild, 'Fotos (' + n + ')');
     atualizarTexto(pilulas.lastElementChild, pendentes + (pendentes === 1 ? ' pendente' : ' pendentes'));
     posicionarPilulas();
   }
 
+  // Tocar numa miniatura do bloco de fotos/evidências do app abre a foto ampliada
+  // (o app só mostra 56 px). O X de remover é um botão irmão e não é afetado.
+  document.addEventListener('click', async (e) => {
+    if (!naVisita()) return;
+    const midia = e.target.closest?.('.h-14.w-14 > img, .h-14.w-14 > video');
+    const src = midia?.getAttribute('src');
+    if (!src?.startsWith('data:')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const d = lerRascunho();
+    if (!d) return;
+    const modelos = await modelosGuardados();
+    if (naVisita()) verFotos(d, modeloDaFicha(modelos, d), true, src);
+  }, true);
+
+  // Na etapa 1, escolhe sozinho o formulário padrão da equipe. Só quando a ficha
+  // ainda não tem formulário e uma vez por ficha: se a pessoa trocar, fica a escolha dela.
+  const FORMULARIO_PADRAO = 'relatorio de atendimento tecnico - saude';
+  let formularioEscolhidoPara = null;
+  function preSelecionarFormulario() {
+    if (!naVisita()) return;
+    const gatilho = document.querySelector('button[data-testid="select-formulario"]');
+    if (!gatilho || gatilho.getAttribute('aria-expanded') === 'true') return;
+    // Com formulário já escolhido (rascunho retomado), o gatilho mostra o nome dele.
+    const atual = normalizar(gatilho.textContent);
+    if (atual && atual !== 'formulario padrao' && !atual.startsWith('selecione')) return;
+    const d = lerRascunho();
+    if (d?.selectedTemplateId) return;
+    const ficha = d?.clientVisitId || 'nova';
+    if (formularioEscolhidoPara === ficha) return;
+    formularioEscolhidoPara = ficha;
+    // Radix Select: sem pointerdown de mouse, click abre e click na opção escolhe.
+    gatilho.click();
+    let tentativas = 0;
+    const escolher = () => {
+      const opcao = [...document.querySelectorAll('[role="option"]')]
+        .find((o) => normalizar(o.textContent) === FORMULARIO_PADRAO);
+      if (opcao) { opcao.click(); return; }
+      if (++tentativas < 20) { setTimeout(escolher, 50); return; }
+      if (gatilho.getAttribute('aria-expanded') === 'true') {
+        document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      }
+    };
+    setTimeout(escolher, 50);
+  }
+
   function mudouRota() {
+    if (!naVisita()) formularioEscolhidoPara = null;
     fecharTela();
     if (!emRascunhos()) {
       painel?.remove();
@@ -1326,6 +1328,7 @@
     const d = lerRascunho();
     if (naVisita() && d?.unidade) void buscarPendentes(usuario);
     montarPilulas(naVisita() ? d : null);
+    preSelecionarFormulario();
     atualizarTexto(popover?.querySelector('[data-vx="rascunho"]'), textoRascunho());
     const ajuste = popover?.querySelector('[data-vx="ajuste-nuvem"]');
     if (ajuste) ajuste.hidden = !d;
