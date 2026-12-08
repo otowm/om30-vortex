@@ -9,14 +9,16 @@ Instale o [Tampermonkey](https://www.tampermonkey.net/) no navegador e permita a
 
 ### [Vortex — rascunho persistente e offline](https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js)
 
-Versão **1.4.1**.
+Versão **1.5.0**.
 
-- Guarda o rascunho da Nova Visita para sobreviver ao fechamento da aba ou do app.
+- Guarda até 30 rascunhos por usuário durante 30 dias. Abra **Rascunhos** na home ou na nuvenzinha para retomar, ver fotos ou excluir.
 - Permite reiniciar o horário de início para agora, escolher outro horário (no dia de hoje, até a hora atual) e descartar o rascunho.
-- Registra o service worker do Vortex e prepara os arquivos da página para uso offline.
 - Em Agendar, abre o formulário de “Novo Agendamento” como modal, em vez de no fim da página. Esc ou um clique fora recarregam a página para fechar.
-- Direciona o login para a página de acesso do cliente.
-- Mostra o estado do rascunho e do offline na nuvenzinha.
+- A pílula **Fotos** abre imagens e vídeos em tela cheia.
+- Recupera as unidades do cache quando a busca falha. A pílula de pendências mostra os apontamentos da unidade e a data da última consulta.
+- **Fotos mais leves**, na nuvenzinha, reduz o tamanho das fotos novas quando ativado.
+- **Câmera em alta resolução** (ligada por padrão, na nuvenzinha): o app abria a câmera em 640×480; o script pede 1920×1440 e a foto sai com até 1600 px. Vídeos também ficam maiores.
+- Prepara o app para abrir offline e direciona o login para a página de acesso do cliente.
 
 Abra o sistema com internet antes de usar o modo offline, para preparar o cache.
 
