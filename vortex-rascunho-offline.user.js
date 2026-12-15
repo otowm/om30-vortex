@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.8.1
+// @version      1.8.2
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.8.1';
+  const VERSAO = '1.8.2';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -1247,6 +1247,7 @@
   const secundaria = 'border bg-background hover:bg-accent';
   const dataCurta = new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: '2-digit' });
   const dataLonga = new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+  const dataHora = new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   const relativo = new Intl.RelativeTimeFormat('pt-BR', { numeric: 'always' });
   const seletorMain = 'main.flex-1.overflow-auto';
   const destinoLista = '/?vx_rascunhos=1';
@@ -1660,13 +1661,14 @@
     media: ['Média', 'bg-amber-100 text-amber-700 dark:bg-amber-900/60 dark:text-amber-300'],
     baixa: ['Baixa', 'bg-muted text-muted-foreground'],
   };
+  const ROTULO_ORIGEM = { manual: 'Manual', visita: 'Visita' };
   const ROTULO_RESOLUTIVIDADE = { resolvido: 'Resolvido', parcialmente_resolvido: 'Parcialmente resolvido', paliativa: 'Paliativa' };
   const FILTRO_HISTORICO = 'vxFiltroHistorico_v1';
   const classeSecao = 'text-xs font-semibold uppercase tracking-wider text-muted-foreground';
   const classeLink = 'text-xs font-medium text-primary hover:underline';
   const classePequeno = 'inline-flex items-center justify-center h-8 px-3 rounded-md border bg-background text-xs font-medium hover:bg-accent';
   const classeCampo = 'flex w-full rounded-md border border-input bg-background px-3 text-base md:text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
-  const estadoUnidadeInicial = (unidade) => ({ unidade, mostrarResolvidos: false, resolucoesAbertas: false, faixaAberta: false, form: null });
+  const estadoUnidadeInicial = (unidade) => ({ unidade, mostrarResolvidos: false, resolucoesAbertas: false, faixaAberta: false, form: null, apAberto: null, visAberta: null });
   let painelUnidade = null;
   let uiUnidade = estadoUnidadeInicial('');
   let versaoUi = 0;
@@ -1716,7 +1718,7 @@
         fontesVisitas.push(r);
         for (const v of listaDe(r.dados)) {
           if (v?.id == null || v.deletedAt || !daUnidade(v)) continue;
-          visitas.set(String(v.id), { quando: quandoVisita(v.data, v.horaInicio, v.createdAt), tipo: v.tipoVisita, motivo: v.motivoVisita, tecnico: v.tecnico });
+          visitas.set(String(v.id), { id: String(v.id), quando: quandoVisita(v.data, v.horaInicio, v.createdAt), tipo: v.tipoVisita, motivo: v.motivoVisita, tecnico: v.tecnico, bruto: v });
         }
       }
     }
@@ -1725,16 +1727,18 @@
       for (const it of listaDe(r.dados)) {
         const id = it?.visitaId || it?.visita?.id;
         if (!id || !it.visita || it.visita.deletedAt || !daUnidade(it) || visitas.has(String(id))) continue;
-        visitas.set(String(id), { quando: quandoVisita(it.data, it.hora, it.createdAt), tipo: it.tipoVisita, motivo: it.motivoVisita, tecnico: it.tecnico });
+        visitas.set(String(id), { id: String(id), quando: quandoVisita(it.data, it.hora, it.createdAt), tipo: it.tipoVisita, motivo: it.motivoVisita, tecnico: it.tecnico, bruto: { ...it.visita, data: it.visita.data ?? it.data, horaInicio: it.visita.horaInicio ?? it.hora } });
       }
     }
+    const visitasTodas = [...visitas.values()].sort((a, b) => b.quando - a.quando);
     const usadas = [apontamentosBase, resolucoesBase, fontesVisitas[0]].filter(Boolean);
     const info = {
       temDados: usadas.length > 0,
       em: usadas.length ? Math.min(...usadas.map((r) => r.em)) : 0,
       abertos,
       resolvidos,
-      visitas: [...visitas.values()].sort((a, b) => b.quando - a.quando).slice(0, 3),
+      visitasTodas,
+      visitas: visitasTodas.slice(0, 3),
       resolucoes: [...resolucoes.values()].filter(daUnidade).sort((a, b) => quandoDe(b) - quandoDe(a)),
       fila: new Map(fila.filter((f) => f.estado !== 'enviado').map((f) => [f.apontamentoId, f])),
     };
@@ -1754,14 +1758,6 @@
   function redesenharUnidade() {
     versaoUi++;
     atualizarHistoricoUnidade(true);
-  }
-
-  function abrirHistoricoDaUnidade(unidade) {
-    try { setItem.call(ss, FILTRO_HISTORICO, JSON.stringify({ unidade, em: Date.now() })); } catch { /* sem filtro */ }
-    // Navegação do react-router (BrowserRouter): pushState + popstate.
-    const estado = { usr: null, key: Math.random().toString(36).slice(2, 10), idx: (history.state?.idx ?? 0) + 1 };
-    history.pushState(estado, '', '/historico');
-    window.dispatchEvent(new PopStateEvent('popstate', { state: estado }));
   }
 
   // O Histórico não aceita unidade na URL: a busca ("local de atendimento ou técnico") recebe o nome.
@@ -1876,16 +1872,43 @@
     return caixa;
   }
 
+  function detalhesApontamento(apontamento) {
+    const caixa = elemento('div', 'space-y-1.5 text-sm');
+    caixa.dataset.vx = 'ap-detalhes';
+    const [rotuloCrit, corCrit] = Object.hasOwn(criticidades, apontamento.criticidade) ? criticidades[apontamento.criticidade] : ['—', ''];
+    caixa.append(elemento('p', 'font-medium break-words', apontamento.titulo || 'Sem título'));
+    const meta = elemento('div', 'flex flex-wrap gap-2 text-xs');
+    const origem = ROTULO_ORIGEM[apontamento.origem ?? 'manual'] ?? apontamento.origem;
+    meta.append(elemento('span', 'font-medium ' + corCrit, rotuloCrit),
+      elemento('span', 'text-muted-foreground', rotuloData(apontamento.ocorridoEm || apontamento.criadoEm, dataHora)),
+      elemento('span', 'text-muted-foreground', origem));
+    caixa.append(meta);
+    if (apontamento.registradoPorNome) caixa.append(elemento('p', 'text-xs text-muted-foreground', 'Registrado por ' + apontamento.registradoPorNome));
+    if (apontamento.relato) caixa.append(elemento('p', detalheClasse + ' whitespace-pre-wrap break-words', apontamento.relato));
+    const evidencias = (Array.isArray(apontamento.evidencias) ? apontamento.evidencias : [])
+      .filter((e) => (typeof e === 'string' ? e : e?.url)).length;
+    if (evidencias) caixa.append(elemento('p', 'text-xs text-muted-foreground', evidencias + (evidencias === 1 ? ' evidência' : ' evidências')));
+    return caixa;
+  }
+
   function itemApontamento(apontamento, info, aberto) {
     const li = elemento('li', 'rounded-md border bg-background p-2.5 space-y-2');
-    const linha = elemento('div', 'flex items-start gap-2');
+    const expandido = uiUnidade.apAberto === String(apontamento.id);
+    const linha = botao('', 'flex w-full items-start gap-2 text-left', () => {
+      uiUnidade.apAberto = expandido ? null : String(apontamento.id);
+      redesenharUnidade();
+    });
+    linha.dataset.vx = 'ap-linha';
+    linha.setAttribute('aria-expanded', String(expandido));
     const [rotulo, cor] = SELOS[apontamento.criticidade] || ['—', 'bg-muted text-muted-foreground'];
     linha.append(
       elemento('span', 'shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ' + cor, rotulo),
-      elemento('p', 'min-w-0 flex-1 text-sm leading-snug line-clamp-2 break-words', apontamento.titulo || apontamento.relato || 'Sem descrição'),
+      elemento('span', 'min-w-0 flex-1 text-sm leading-snug break-words' + (expandido ? '' : ' line-clamp-2'), apontamento.titulo || apontamento.relato || 'Sem descrição'),
       elemento('span', 'shrink-0 text-xs text-muted-foreground tabular-nums', rotuloData(apontamento.ocorridoEm || apontamento.criadoEm, dataCurta)),
+      elemento('span', 'shrink-0 text-xs text-muted-foreground', expandido ? '▴' : '▾'),
     );
     li.append(linha);
+    if (expandido) li.append(detalhesApontamento(apontamento));
     const fila = info.fila.get(String(apontamento.id));
     const acoes = elemento('div', 'flex flex-wrap items-center justify-end gap-2');
     if (!aberto) acoes.append(elemento('span', 'text-xs text-muted-foreground', 'resolvido'));
@@ -1904,6 +1927,106 @@
     if (acoes.childElementCount) li.append(acoes);
     if (aberto && uiUnidade.form?.apId === String(apontamento.id)) li.append(formularioResolver(apontamento));
     return li;
+  }
+
+  const TIPOS_CAMPO_IGNORADOS = new Set(['foto', 'assinatura', 'geo', 'apontamento_critico', 'registro_resolucao']);
+
+  // Texto de um campo de modelo, como o app (hte): vazio e tipos sem texto ficam de fora.
+  function textoCampoCustom(meta, valor) {
+    if (valor == null || valor === '' || !meta || TIPOS_CAMPO_IGNORADOS.has(meta.tipo)) return '';
+    if (meta.tipo === 'agendar_retorno') {
+      if (!valor || typeof valor !== 'object' || Array.isArray(valor) || !valor.data) return '';
+      const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(valor.data);
+      const dia = iso ? iso[3] + '/' + iso[2] + '/' + iso[1] : valor.data;
+      return valor.hora ? dia + ' às ' + valor.hora : dia;
+    }
+    if (Array.isArray(valor)) return valor.filter((x) => x == null || typeof x !== 'object').map(String).join(', ');
+    if (typeof valor === 'boolean') return valor ? 'Sim' : 'Não';
+    if (typeof valor === 'object') return '';
+    const iso = meta.tipo === 'data' && typeof valor === 'string' && /^(\d{4})-(\d{2})-(\d{2})$/.exec(valor);
+    return iso ? iso[3] + '/' + iso[2] + '/' + iso[1] : DATA_URL.test(String(valor)) ? '' : String(valor);
+  }
+
+  function linhaDetalhe(rotulo, valor) {
+    const linha = elemento('div', 'space-y-0.5');
+    linha.append(elemento('p', 'text-xs text-muted-foreground', rotulo),
+      elemento('p', 'text-sm whitespace-pre-wrap break-words', valor));
+    return linha;
+  }
+
+  function urlFichaCompleta(v) {
+    const br = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(v.data || '');
+    const dia = br ? br[3] + '-' + br[2] + '-' + br[1] : /^\d{4}-\d{2}-\d{2}/.test(v.data || '') ? v.data.slice(0, 10) : '';
+    return '/historico?' + new URLSearchParams(dia ? { dataDe: dia, dataAte: dia, vx_ficha: v.id } : { vx_ficha: v.id });
+  }
+
+  function detalhesVisita(visita) {
+    const v = visita.bruto || {};
+    const caixa = elemento('div', 'space-y-2 pt-1');
+    caixa.dataset.vx = 'vis-detalhes';
+    const campos = [];
+    const lista = (x) => (Array.isArray(x) ? x.filter(Boolean).map(String).join(', ') : '');
+    campos.push(['Data', v.data]);
+    campos.push(['Horário', v.horaInicio && v.horaFim ? v.horaInicio + '–' + v.horaFim : v.horaInicio]);
+    campos.push(['Tipo de visita', v.tipoVisita]);
+    campos.push(['Motivo', v.motivoVisita]);
+    campos.push(['Status do atendimento', [v.statusAtendimento, v.justificativaNaoAtendido].filter(Boolean).join(' — ')]);
+    campos.push(['Setores visitados', lista(v.setores)]);
+    const ids = Array.isArray(v.sistemas) ? v.sistemas : [];
+    campos.push(['Sistemas', ids.map((id) => v.sistemasLabels?.[id] ?? id).join(', ')]);
+    for (const [id, mods] of Object.entries(v.modulos || {})) {
+      if (lista(mods)) campos.push(['Módulos (' + (v.sistemasLabels?.[id] ?? id) + ')', lista(mods)]);
+    }
+    campos.push(['Observações', v.observacoes]);
+    campos.push(['Técnico', [v.tecnico, v.tecnicoCargo].filter(Boolean).join(' — ')]);
+    campos.push(['Responsável', [v.responsavelNome, v.responsavelCargo].filter(Boolean).join(' — ')]);
+    for (const meta of Array.isArray(v.customFieldsMeta) ? v.customFieldsMeta : []) {
+      campos.push([meta.label || String(meta.id), textoCampoCustom(meta, v.customFields?.['custom_' + meta.id])]);
+    }
+    for (const [rotulo, valor] of campos) if (valor) caixa.append(linhaDetalhe(rotulo, valor));
+    if (v.totalFotos > 0) caixa.append(elemento('p', 'text-xs text-muted-foreground', v.totalFotos + (v.totalFotos === 1 ? ' foto' : ' fotos') + ' na ficha completa'));
+    // Sem como abrir o detalhe nativo (zte) com segurança de dentro da Nova Visita: vai em nova aba.
+    // Com o script do GLPI, vx_ficha abre a ficha; sem ele, o dia fica filtrado.
+    const acoes = elemento('div', 'flex justify-end');
+    acoes.append(botao('Abrir ficha completa', classePequeno, () => {
+      window.open(urlFichaCompleta({ id: visita.id, data: v.data }), '_blank', 'noopener');
+    }));
+    caixa.append(acoes);
+    return caixa;
+  }
+
+  function itemVisita(visita, expandido, alternar) {
+    const li = elemento('li', 'text-sm leading-snug break-words');
+    const linha = botao('', 'flex w-full items-start gap-1 text-left', alternar);
+    linha.dataset.vx = 'vis-linha';
+    linha.setAttribute('aria-expanded', String(expandido));
+    linha.append(elemento('span', 'font-medium tabular-nums', visita.quando ? dataCurta.format(new Date(visita.quando)) : '—'),
+      elemento('span', 'min-w-0 flex-1 text-muted-foreground', [''].concat([visita.tipo, visita.motivo, visita.tecnico].filter(Boolean)).join(' · ')),
+      elemento('span', 'shrink-0 text-xs text-muted-foreground', expandido ? '▴' : '▾'));
+    li.append(linha);
+    if (expandido) li.append(detalhesVisita(visita));
+    return li;
+  }
+
+  // Janela sobreposta (não muda a rota nem toca no rascunho) com todas as visitas da unidade.
+  function abrirVisitasDaUnidade(unidade, visitas) {
+    const { corpo } = abrirTela('Visitas · ' + unidadeCurta(unidade), true);
+    corpo.dataset.vx = 'visitas-unidade';
+    let aberta = null;
+    const renderizar = () => {
+      if (!visitas.length) {
+        corpo.replaceChildren(elemento('p', detalheClasse, 'Nenhuma visita desta unidade neste aparelho.'));
+        return;
+      }
+      const ul = elemento('ul', 'space-y-3');
+      for (const v of visitas) {
+        const li = itemVisita(v, aberta === v.id, () => { aberta = aberta === v.id ? null : v.id; renderizar(); });
+        li.className += ' rounded-md border bg-background p-2.5';
+        ul.append(li);
+      }
+      corpo.replaceChildren(ul);
+    };
+    renderizar();
   }
 
   function secoesDaUnidade(info) {
@@ -1931,16 +2054,15 @@
     visitas.append(cabecalhoSecao('Últimas visitas'));
     if (info.visitas.length) {
       const ul = elemento('ul', 'space-y-1');
-      for (const v of info.visitas) {
-        const li = elemento('li', 'text-sm leading-snug break-words');
-        li.append(elemento('span', 'font-medium tabular-nums', v.quando ? dataCurta.format(new Date(v.quando)) : '—'),
-          elemento('span', 'text-muted-foreground', [''].concat([v.tipo, v.motivo, v.tecnico].filter(Boolean)).join(' · ')));
-        ul.append(li);
-      }
+      for (const v of info.visitas) ul.append(itemVisita(v, uiUnidade.visAberta === v.id, () => {
+        uiUnidade.visAberta = uiUnidade.visAberta === v.id ? null : v.id;
+        redesenharUnidade();
+      }));
       visitas.append(ul);
     } else visitas.append(vazio('Nenhuma visita registrada.'));
     const unidade = uiUnidade.unidade;
-    visitas.append(botao('Ver todo o histórico', classePequeno, () => abrirHistoricoDaUnidade(unidade)));
+    const todas = info.visitasTodas;
+    visitas.append(botao('Ver todo o histórico', classePequeno, () => abrirVisitasDaUnidade(unidade, todas)));
     secoes.push(visitas);
 
     const resolucoes = elemento('div', 'px-4 py-3 space-y-2');

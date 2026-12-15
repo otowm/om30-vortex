@@ -9,7 +9,7 @@ Instale o [Tampermonkey](https://www.tampermonkey.net/) no navegador e permita a
 
 ### [Vortex — rascunho persistente e offline](https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js)
 
-Versão **1.8.1**.
+Versão **1.8.2**. Os apontamentos do "Histórico desta unidade" (painel e faixa) expandem ao toque com os detalhes completos; as visitas também expandem e "Ver todo o histórico" abre uma janela sobreposta com as visitas da unidade (sem sair da Nova Visita), com "Abrir ficha completa" em nova aba.
 
 - **Minhas Visitas** também abre na hora com a cópia guardada (só a lista; ao abrir uma visita, fotos e assinaturas vêm do servidor) e mostra “atualizando…”, “atualizado às HH:mm” ou “cópia de dd/MM HH:mm”.
 
