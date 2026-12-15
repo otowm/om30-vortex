@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — lançar visita no GLPI
 // @namespace    otowm.vortex
-// @version      1.10.1
+// @version      1.11.0
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js
@@ -51,49 +51,85 @@
       ? (espacoMotivo > 1 ? motivo.slice(0, espacoMotivo - 1).trimEnd() + '…' : '') : motivo;
     const titulo = [tipo, motivoTitulo, unidade].filter(Boolean).join(' - ').slice(0, 255);
     const modulos = [...new Set(Object.values(visita.modulos || {}).flatMap(lista))];
-    const linhas = [];
-    const linha = (rotulo, valor) => {
-      if (texto(valor)) linhas.push(`<p><strong>${escapar(rotulo)}:</strong> ${escapar(valor).replace(/\r\n?|\n/g, '<br>')}</p>`);
-    };
-    linha('Observações', visita.observacoes);
-    linha('Setores', lista(visita.setores).join(', '));
+    // 1.11.0: identificação (tabela), observações (bloco com traço), checklist (tabela) e rodapé.
+    // Tags e estilos inline que o TinyMCE e o sanitizador do GLPI 10.0.18 mantêm (ver CONTEXTO).
+    const identificacao = [], observacoes = [], checklist = [];
+    const tabela = (valor, rotulo) => { if (texto(valor)) identificacao.push([rotulo, texto(valor)]); };
+    const bloco = (rotulo, valor) => { if (texto(valor)) observacoes.push([rotulo, String(valor)]); };
+    const semDoisPontos = (rotulo) => texto(rotulo).replace(/\s*:$/, '');
+    tabela(unidade, 'Unidade');
+    tabela(quando(visita), 'Data');
+    tabela([visita.responsavelNome, visita.responsavelCargo].map(texto).filter(Boolean).join(' — '), 'Responsável');
+    tabela(lista(visita.setores).join(', '), 'Setores');
+    bloco('Observações', visita.observacoes);
     const sistemas = [...new Set([...lista(visita.sistemas), ...Object.keys(visita.modulos || {})])];
-    linha('Sistemas / módulos', sistemas.map((s) => {
+    tabela(sistemas.map((s) => {
       const nome = visita.sistemasLabels?.[s] || s;
       const nomes = lista(visita.modulos?.[s]);
       return nomes.length ? `${nome}: ${nomes.join(', ')}` : nome;
-    }).join('; '));
-    linha('Responsável', [visita.responsavelNome, visita.responsavelCargo].map(texto).filter(Boolean).join(' — '));
-    linha('Técnico', visita.tecnico);
-    linha('Status do atendimento', visita.statusAtendimento);
-    if (normalizar(visita.statusAtendimento).replace(/[ _-]/g, '') === 'naoatendido') linha('Justificativa', visita.justificativaNaoAtendido);
+    }).join('; '), 'Sistemas / módulos');
+    tabela(visita.statusAtendimento, 'Status do atendimento');
+    if (normalizar(visita.statusAtendimento).replace(/[ _-]/g, '') === 'naoatendido') tabela(visita.justificativaNaoAtendido, 'Justificativa');
     for (const [chave, valor] of Object.entries(visita.customFields || {})) {
       const simples = (v) => (typeof v === 'string' || typeof v === 'number') && !/^data:/i.test(texto(v));
-      const conteudo = Array.isArray(valor) && valor.every((v) => typeof v === 'string')
-        ? valor.filter(simples).map(texto).filter(Boolean).join(', ') : simples(valor) ? texto(valor) : '';
+      const ehLista = Array.isArray(valor) && valor.every((v) => typeof v === 'string');
+      const conteudo = ehLista ? valor.filter(simples).map(texto).filter(Boolean).join(', ') : simples(valor) ? texto(valor) : '';
       const meta = visita.customFieldsMeta?.find((m) => chave === m.id || chave === 'custom_' + m.id);
-      const rotulo = meta?.label || chave;
+      const rotulo = semDoisPontos(meta?.label || chave);
       // Alguns modelos repetem a data da visita como um campo personalizado.
       if (normalizar(rotulo) === 'data' && [texto(visita.data), dataIso(visita.data)].includes(conteudo)) continue;
       if (normalizar(rotulo) === 'motivo' && texto(conteudo).replace(/\s+/g, ' ') === motivo) continue;
-      linha(rotulo, conteudo);
+      if (!conteudo) continue;
+      const tipoCampo = normalizar(meta?.tipo);
+      const simNao = ehLista && valor.map(normalizar).filter(Boolean).every((v) => v === 'sim' || v === 'nao');
+      if (tipoCampo === 'checkbox' || (!tipoCampo && simNao)) checklist.push([rotulo, conteudo]);
+      else if (!ehLista && (tipoCampo === 'textarea' || /[\r\n]/.test(String(valor)) || texto(valor).length > 150)) bloco(rotulo, valor);
+      else tabela(conteudo, rotulo);
     }
+    const BORDA = 'border:1px solid #8c8c8c;padding:4px 8px;vertical-align:top';
+    const linhaTabela = ([rotulo, valor], celula = 'td') =>
+      `<tr><${celula} style="${BORDA};text-align:left">${celula === 'th' ? escapar(rotulo) : `<strong>${escapar(rotulo)}</strong>`}</${celula}><${celula} style="${BORDA};text-align:left">${escapar(valor)}</${celula}></tr>`;
+    const tabelaHtml = (linhas, cabecalho) => `<table style="border-collapse:collapse;margin:0 0 12px"><tbody>${
+      cabecalho ? linhaTabela(cabecalho, 'th') : ''}${linhas.map((l) => linhaTabela(l)).join('')}</tbody></table>`;
+    const partes = [];
+    if (identificacao.length) partes.push(tabelaHtml(identificacao));
+    for (const [rotulo, valor] of observacoes) {
+      // Texto exatamente como digitado: só escapa e troca as quebras por <br>.
+      const corpo = String(valor).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]).replace(/\r\n?|\n/g, '<br>');
+      partes.push(`<p><strong>${escapar(rotulo)}</strong></p>\n<blockquote style="border-left:3px solid #8c8c8c;margin:0 0 12px;padding:2px 0 2px 12px">${corpo}</blockquote>`);
+    }
+    if (checklist.length) partes.push(tabelaHtml(checklist.map(([p, r]) => [p.replace(/\?\s*:$/, '?'), r]), ['Pergunta', 'Resposta']));
+    const rodape = [];
+    if (texto(visita.tecnico)) rodape.push(`<p><strong>Técnico:</strong> ${escapar(visita.tecnico)}</p>`);
     const id = texto(visita.id);
     if (id) {
       const dia = dataIso(visita.data);
       const parametros = new URLSearchParams(dia ? { dataDe: dia, dataAte: dia, vx_ficha: id } : { vx_ficha: id });
       if (unidade) parametros.set('busca', unidade);
-      linhas.push(`<p><strong>Ficha Vortex:</strong> <a href="${escapar('https://vortexom30.replit.app/historico?' + parametros)}">${escapar(id)}</a></p>`);
+      const horario = [texto(visita.horaInicio), texto(visita.horaFim)].filter(Boolean).join('–');
+      const rotuloLink = [unidade, [texto(visita.data), horario].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
+      rodape.push(`<p><strong>Ficha Vortex:</strong> <a href="${escapar('https://vortexom30.replit.app/historico?' + parametros)}">${escapar(rotuloLink || id)}</a>${rotuloLink ? ` <span>(${escapar(id)})</span>` : ''}</p>`);
     }
+    if (rodape.length) partes.push('<hr>', ...rodape);
     return {
       titulo,
       tituloAbreviado: titulo !== [tipo, motivo, unidade].filter(Boolean).join(' - '),
-      descricaoHtml: linhas.join('\n'),
+      descricaoHtml: partes.join('\n'),
       unidade, modulos, visitId: texto(visita.id),
       data: texto(visita.data), horaInicio: texto(visita.horaInicio), horaFim: texto(visita.horaFim),
       dataAbertura: dataAbertura(visita.data, visita.horaInicio),
       duracaoSegundos: duracao(visita),
     };
+  }
+
+  // "06/11/2026 · 15:43–16:19 (36min)"; sem data, ''.
+  function quando(visita) {
+    const data = texto(visita.data);
+    if (!data) return '';
+    const horario = [texto(visita.horaInicio), texto(visita.horaFim)].filter(Boolean).join('–');
+    const minutos = Math.round(duracao(visita) / 60);
+    const tempo = minutos > 0 ? (minutos < 60 ? `${minutos}min` : `${Math.floor(minutos / 60)}h${minutos % 60 ? String(minutos % 60).padStart(2, '0') : ''}`) : '';
+    return [data, horario].filter(Boolean).join(' · ') + (tempo ? ` (${tempo})` : '');
   }
 
   function dataIso(data) {
@@ -723,8 +759,9 @@
   // guarda só o que o controle usa, nunca fotos nem assinaturas.
   // 1.10.1: as visitas do próprio técnico (desde vxGlpiDesde − 60 dias) levam também os campos
   // de texto do lançamento e a marca `_lanc`, para lançar sem buscar /api/visitas/<id>.
-  const CHAVE_CACHE_VISITAS = 'vxGlpiVisitasCache_v2';
-  const CHAVES_CACHE_ANTIGAS = ['vxGlpiVisitasCache_v1'];
+  // v3 (1.11.0): customFieldsMeta guarda também `tipo`, que separa tabela, observação e checklist.
+  const CHAVE_CACHE_VISITAS = 'vxGlpiVisitasCache_v3';
+  const CHAVES_CACHE_ANTIGAS = ['vxGlpiVisitasCache_v1', 'vxGlpiVisitasCache_v2'];
   const VALIDADE_VISITAS = 2 * 60 * 1000;
   const LIMITE_CACHE_VISITAS = 1500000;
   const JANELA_LANCAMENTO = 60 * 24 * 60 * 60 * 1000;
@@ -757,7 +794,7 @@
     }
     if (Object.keys(personalizados).length) o.customFields = personalizados;
     const meta = Array.isArray(v.customFieldsMeta) ? v.customFieldsMeta.filter((m) => m && m.id != null)
-      .map((m) => m.label != null ? { id: m.id, label: m.label } : { id: m.id }) : [];
+      .map((m) => Object.fromEntries(['id', 'label', 'tipo'].filter((k) => m[k] != null).map((k) => [k, m[k]]))) : [];
     if (meta.length) o.customFieldsMeta = meta;
     o._lanc = 1;
     return o;
@@ -980,7 +1017,8 @@
       }
       // Só altera o necessário para o observador não alimentar a si mesmo.
       if (etiqueta.textContent !== rotulo) etiqueta.textContent = rotulo;
-      const classes = 'inline-flex items-center rounded-md border px-2.5 py-0.5 text-xs font-semibold ml-1 whitespace-nowrap ' + (acao ? 'cursor-pointer ' : 'cursor-default ') + cores;
+      // 1.11.0: sempre na linha de baixo do status do app, alinhada à esquerda (coluna regular).
+      const classes = 'flex w-fit mt-1 items-center rounded-md border px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap ' + (acao ? 'cursor-pointer ' : 'cursor-default ') + cores;
       if (etiqueta.className !== classes) etiqueta.className = classes;
       if (etiqueta.title !== titulo) etiqueta.title = titulo;
       etiqueta.onclick = (e) => { e.stopPropagation(); acao?.(); };
