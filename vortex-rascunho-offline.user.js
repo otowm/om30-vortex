@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.6.0
+// @version      1.7.0
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
-// @description  Guarda e retoma rascunhos da Nova Visita, já escolhe o Relatório de Atendimento Técnico - Saúde, recupera unidades offline, amplia as fotos ao tocar na miniatura, mostra apontamentos pendentes e tira fotos da câmera em alta resolução. Permite escolher o horário de início, abre o Novo Agendamento em modal, prepara o offline e direciona o login para o cliente.
+// @description  Guarda e retoma rascunhos da Nova Visita, já escolhe o Relatório de Atendimento Técnico - Saúde, recupera unidades offline, busca e corrige a rolagem da lista de unidades no toque, mostra as fotos por "Ver fotos" e confirma antes de excluir, permite assinar na horizontal, mostra apontamentos pendentes e tira fotos da câmera em alta resolução. Permite escolher o horário de início, abre o Novo Agendamento em modal, prepara o offline e direciona o login para o cliente.
 // @match        https://vortexom30.replit.app/*
 // @run-at       document-start
 // @grant        none
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.6.0';
+  const VERSAO = '1.7.0';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -1000,7 +1000,10 @@
   }
 
   function verFotos(d, modelo, podeRemover, inicio) {
-    const grupos = agruparFotos(d, modelo);
+    verGrupos(agruparFotos(d, modelo), podeRemover, inicio);
+  }
+
+  function verGrupos(grupos, podeRemover, inicio) {
     const fotos = grupos.flatMap(({ fotos }) => fotos);
     if (!fotos.length) return;
     const { dialogo, corpo } = abrirTela('Fotos', true);
@@ -1055,14 +1058,13 @@
       const recado = elemento('p', detalheClasse);
       recado.setAttribute('role', 'status');
       if (podeRemover) acoes.append(botao('Remover', acaoClasse + 'text-destructive hover:bg-accent', () => {
-        const miniaturas = document.querySelectorAll(seletorMain + ' .h-14.w-14 > img, ' + seletorMain + ' .h-14.w-14 > video');
-        const miniatura = Array.from(miniaturas).find((el) => el.getAttribute('src') === src);
-        const remover = miniatura?.parentElement.querySelector('button.bg-destructive');
+        const miniatura = Array.from(document.querySelectorAll(SELETOR_MIDIA)).find((el) => el.getAttribute('src') === src);
+        const remover = miniatura?.parentElement.querySelector(':scope > button.bg-destructive');
         if (!remover) {
           recado.textContent = 'Vá até a etapa onde está esta foto para removê-la';
           return;
         }
-        fecharTela();
+        // Passa pela mesma confirmação do X da miniatura.
         remover.click();
       }));
       corpo.append(acoes, recado, midia);
@@ -1165,20 +1167,276 @@
     posicionarPilulas();
   }
 
-  // Tocar numa miniatura do bloco de fotos/evidências do app abre a foto ampliada
-  // (o app só mostra 56 px). O X de remover é um botão irmão e não é afetado.
-  document.addEventListener('click', async (e) => {
-    if (!naVisita()) return;
-    const midia = e.target.closest?.('.h-14.w-14 > img, .h-14.w-14 > video');
-    const src = midia?.getAttribute('src');
-    if (!src?.startsWith('data:')) return;
+  // ── Galeria: "Ver fotos (N)" e confirmação antes de excluir ───────────────
+  // Bloco de fotos do app (QN no bundle de 15/12): div.space-y-2 > p (título) +
+  // div.flex-wrap com as miniaturas .h-14.w-14 (img/video + X button.bg-destructive).
+  // A miniatura não abre nada (fica o comportamento nativo); o botão ao lado do
+  // título abre o visualizador, longe do X.
+  const SELETOR_X = '.h-14.w-14 > button.bg-destructive';
+  const SELETOR_MIDIA = '.h-14.w-14 > img, .h-14.w-14 > video';
+  const exclusaoConfirmada = new WeakSet();
+
+  function fecharConfirmacao() {
+    document.getElementById('vx-confirmar')?.remove();
+  }
+
+  function confirmarExclusao(x) {
+    fecharConfirmacao();
+    const dialogo = elemento('dialog', 'bg-background text-foreground');
+    dialogo.id = 'vx-confirmar';
+    dialogo.setAttribute('role', 'alertdialog');
+    const quadro = elemento('div', 'p-4');
+    const titulo = elemento('p', 'text-base font-semibold', 'Excluir esta foto?');
+    titulo.id = 'vx-confirmar-titulo';
+    dialogo.setAttribute('aria-labelledby', titulo.id);
+    const cancelar = botao('Cancelar', acaoClasse + secundaria, fecharConfirmacao);
+    cancelar.autofocus = true;
+    const excluir = botao('Excluir', acaoClasse + 'bg-destructive text-destructive-foreground', () => {
+      fecharConfirmacao();
+      if (!x.isConnected) return;
+      fecharTela();
+      exclusaoConfirmada.add(x);
+      x.click();
+    });
+    const acoes = elemento('div', 'flex justify-end gap-2 mt-4');
+    acoes.append(cancelar, excluir);
+    quadro.append(titulo, acoes);
+    dialogo.append(quadro);
+    dialogo.addEventListener('cancel', (e) => { e.preventDefault(); fecharConfirmacao(); });
+    dialogo.addEventListener('click', (e) => { if (e.target === dialogo) fecharConfirmacao(); });
+    document.body.append(dialogo);
+    if (dialogo.showModal) dialogo.showModal();
+    else dialogo.setAttribute('open', '');
+    cancelar.focus();
+  }
+
+  // Captura antes do React: o X só chega ao app depois de "Excluir".
+  document.addEventListener('click', (e) => {
+    const x = e.target.closest?.(SELETOR_X);
+    if (!x) return;
+    if (exclusaoConfirmada.has(x)) {
+      exclusaoConfirmada.delete(x);
+      return;
+    }
     e.preventDefault();
-    e.stopPropagation();
-    const d = lerRascunho();
-    if (!d) return;
-    const modelos = await modelosGuardados();
-    if (naVisita()) verFotos(d, modeloDaFicha(modelos, d), true, src);
+    e.stopImmediatePropagation();
+    confirmarExclusao(x);
   }, true);
+
+  function fotosDoBloco(bloco) {
+    return Array.from(bloco.querySelectorAll(SELETOR_MIDIA))
+      .filter((m) => m.parentElement.querySelector(':scope > button.bg-destructive'))
+      .map((m) => m.getAttribute('src')).filter(Boolean);
+  }
+
+  function montarGalerias() {
+    const blocos = new Set();
+    for (const x of document.querySelectorAll(SELETOR_X)) {
+      const titulo = x.parentElement.parentElement?.previousElementSibling;
+      const anterior = titulo?.dataset.vx === 'ver-fotos' ? titulo.previousElementSibling : titulo;
+      if (anterior?.tagName === 'P' && anterior.parentElement) blocos.add(anterior.parentElement);
+    }
+    for (const b of document.querySelectorAll('[data-vx="ver-fotos"]')) {
+      if (blocos.has(b.parentElement) && fotosDoBloco(b.parentElement).length) continue;
+      b.parentElement?.removeAttribute('data-vx-galeria');
+      b.remove();
+    }
+    for (const bloco of blocos) {
+      const total = fotosDoBloco(bloco).length;
+      if (!total) continue;
+      let b = bloco.querySelector(':scope > [data-vx="ver-fotos"]');
+      if (!b) {
+        const titulo = Array.from(bloco.children).find((el) => el.tagName === 'P');
+        if (!titulo) continue;
+        b = botao('', 'inline-flex items-center justify-center h-8 px-2.5 rounded-md border bg-background text-xs font-medium hover:bg-accent', () => {
+          const fotos = fotosDoBloco(bloco);
+          const rotulo = titulo.textContent.trim() || 'Fotos';
+          if (fotos.length) verGrupos([{ rotulo, fotos }], true);
+        });
+        b.dataset.vx = 'ver-fotos';
+        titulo.after(b);
+        bloco.setAttribute('data-vx-galeria', '');
+      }
+      atualizarTexto(b, 'Ver fotos (' + total + ')');
+    }
+  }
+
+  // ── Lista de unidades: busca e rolagem no toque ───────────────────────────
+  // Causa do pulo (Radix Select, bundle de 15/12): SelectScrollUp/DownButton, ao
+  // montar, chamam scrollIntoView({block:'nearest'}) no item em foco e, em
+  // pointermove, rolam sozinhos a cada 50 ms. No mouse o foco segue o ponteiro;
+  // no toque fica no item selecionado/primeiro. Ao chegar ao fim e subir um pouco,
+  // o botão de descer remonta e a lista volta para esse item (o topo). Por isso os
+  // botões ficam escondidos, o foco sai dos itens ao tocar e o viewport rola nativo.
+  // O Select também fecha em window resize (teclado virtual): com a busca em uso,
+  // esses resizes não chegam ao app.
+  const SELETOR_UNIDADE = 'button[data-testid="select-unidade"][aria-expanded="true"]';
+  let buscaUnidade = null;
+
+  function listaUnidadesAberta() {
+    const id = document.querySelector(SELETOR_UNIDADE)?.getAttribute('aria-controls');
+    const lista = id ? document.getElementById(id) : null;
+    return lista?.getAttribute('role') === 'listbox' ? lista : null;
+  }
+
+  function filtrarUnidades(lista, rolar) {
+    const caixa = lista.querySelector(':scope > [data-vx-busca]');
+    if (!caixa) return;
+    const termo = normalizar(caixa.querySelector('input').value);
+    let visiveis = 0;
+    for (const opcao of lista.querySelectorAll('[role="option"]')) {
+      const mostra = !termo || normalizar(opcao.textContent).includes(termo);
+      if (opcao.hasAttribute('data-vx-oculta') === mostra) opcao.toggleAttribute('data-vx-oculta', !mostra);
+      if (mostra) visiveis++;
+    }
+    const vazio = caixa.querySelector('p');
+    if (vazio.hidden !== visiveis > 0) vazio.hidden = visiveis > 0;
+    if (rolar) {
+      const viewport = lista.querySelector('[data-radix-select-viewport]');
+      if (viewport) viewport.scrollTop = 0;
+    }
+  }
+
+  // Teclado virtual: a lista não pode passar da parte visível da tela.
+  function ajustarAlturaUnidades(lista) {
+    const vv = window.visualViewport;
+    if (!vv || !lista?.isConnected) return;
+    const caixa = lista.getBoundingClientRect();
+    const disponivel = lista.dataset.side === 'top'
+      ? caixa.bottom - vv.offsetTop
+      : vv.offsetTop + vv.height - caixa.top;
+    lista.style.maxHeight = Math.max(120, Math.floor(disponivel - 8)) + 'px';
+  }
+
+  function montarBuscaUnidades(lista) {
+    lista.setAttribute('data-vx-unidades', '');
+    const caixa = elemento('div', 'p-1 border-b');
+    caixa.setAttribute('data-vx-busca', '');
+    const campo = elemento('input', 'flex h-10 w-full rounded-md border border-input bg-background px-3 text-base placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring');
+    campo.type = 'search';
+    campo.placeholder = 'Buscar unidade';
+    campo.autocomplete = 'off';
+    campo.enterKeyHint = 'search';
+    campo.setAttribute('aria-label', 'Buscar unidade');
+    const vazio = elemento('p', 'py-6 text-center text-sm text-muted-foreground', 'Nenhuma unidade encontrada');
+    vazio.hidden = true;
+    // O typeahead do Radix (onKeyDown do conteúdo) roubaria as letras; só Esc passa.
+    for (const tipo of ['keydown', 'keypress', 'keyup']) {
+      campo.addEventListener(tipo, (e) => { if (e.key !== 'Escape') e.stopPropagation(); });
+    }
+    campo.addEventListener('input', () => filtrarUnidades(lista, true));
+    campo.addEventListener('focus', () => {
+      buscaUnidade = campo;
+      ajustarAlturaUnidades(lista);
+      setTimeout(() => ajustarAlturaUnidades(lista), 350);
+    });
+    caixa.append(campo, vazio);
+    lista.prepend(caixa);
+  }
+
+  function prepararListaUnidades() {
+    const lista = listaUnidadesAberta();
+    if (!lista) return;
+    if (!lista.hasAttribute('data-vx-unidades')) montarBuscaUnidades(lista);
+    else filtrarUnidades(lista, false);
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse') return;
+    const lista = e.target.closest?.('[data-vx-unidades]');
+    const ativo = document.activeElement;
+    if (lista && ativo !== lista && ativo?.getAttribute('role') === 'option' && lista.contains(ativo)) {
+      lista.focus({ preventScroll: true });
+    }
+  }, true);
+  window.addEventListener('resize', (e) => {
+    if (buscaUnidade?.isConnected) e.stopImmediatePropagation();
+    else buscaUnidade = null;
+  }, true);
+  window.visualViewport?.addEventListener('resize', () => {
+    if (buscaUnidade?.isConnected) ajustarAlturaUnidades(buscaUnidade.closest('[data-vx-unidades]'));
+  });
+
+  // ── Assinatura na horizontal ──────────────────────────────────────────────
+  // O pad do app (hook com canvasRef/pointerHandlers/exportPng) guarda os traços
+  // como vetores; em ResizeObserver, resize e visualViewport resize ele recalcula
+  // o canvas e reencaixa o desenho, e o PNG sai do contorno dos traços. Girar a
+  // tela não perde nem distorce a assinatura (só encerra um traço em andamento).
+  // Girar com CSS quebraria as coordenadas (getBoundingClientRect + clientX/Y).
+  const RECOLHER = 'button[aria-label="Recolher assinatura"], button[aria-label="Collapse signature"]';
+  let horizontal = null;
+
+  function avisoGiro(dialogo) {
+    if (dialogo.querySelector('[data-vx="aviso-giro"]')) return;
+    const aviso = elemento('p', 'shrink-0 mt-2 rounded-md border border-amber-500 px-3 py-2 text-sm text-amber-700 dark:text-amber-400',
+      'Gire o celular para a horizontal');
+    aviso.dataset.vx = 'aviso-giro';
+    aviso.setAttribute('role', 'status');
+    const topo = dialogo.querySelector('header');
+    if (topo) topo.after(aviso);
+    else dialogo.prepend(aviso);
+  }
+
+  function sairHorizontal() {
+    const atual = horizontal;
+    horizontal = null;
+    if (!atual) return;
+    try { screen.orientation?.unlock?.(); } catch { /* sem trava */ }
+    if (atual.entrou && document.fullscreenElement) document.exitFullscreen?.()?.catch?.(() => {});
+    montarAssinaturaHorizontal();
+  }
+
+  async function alternarHorizontal(dialogo) {
+    if (horizontal?.dialogo === dialogo) { sairHorizontal(); return; }
+    sairHorizontal();
+    dialogo.querySelector('[data-vx="aviso-giro"]')?.remove();
+    const raiz = document.documentElement;
+    let entrou = false;
+    if (!document.fullscreenElement && raiz.requestFullscreen) {
+      try {
+        await raiz.requestFullscreen({ navigationUI: 'hide' });
+        entrou = true;
+      } catch { /* tenta travar mesmo assim (PWA) */ }
+    }
+    try {
+      await screen.orientation.lock('landscape');
+      horizontal = { dialogo, entrou };
+      if (!dialogo.isConnected) sairHorizontal();
+    } catch {
+      // iOS e navegadores sem trava: não fica preso em tela cheia.
+      if (entrou && document.fullscreenElement) await document.exitFullscreen?.()?.catch?.(() => {});
+      if (dialogo.isConnected && !(innerWidth > innerHeight)) avisoGiro(dialogo);
+    }
+    montarAssinaturaHorizontal();
+  }
+
+  function montarAssinaturaHorizontal() {
+    if (horizontal && (!horizontal.dialogo.isConnected || horizontal.dialogo.dataset.state === 'closed')) sairHorizontal();
+    for (const recolher of document.querySelectorAll(RECOLHER)) {
+      const dialogo = recolher.closest('[role="dialog"]');
+      const acoes = recolher.parentElement;
+      if (!dialogo || !acoes) continue;
+      let b = acoes.querySelector(':scope > [data-vx="horizontal"]');
+      if (!dialogo.querySelector('canvas')) {
+        b?.remove();
+        continue;
+      }
+      if (!b) {
+        b = botao('', 'inline-flex items-center justify-center min-h-11 px-3 rounded-md border bg-background text-sm font-medium hover:bg-accent',
+          () => void alternarHorizontal(dialogo));
+        b.dataset.vx = 'horizontal';
+        acoes.prepend(b);
+      }
+      atualizarTexto(b, horizontal?.dialogo === dialogo ? 'Voltar à vertical' : 'Assinar na horizontal');
+    }
+  }
+
+  document.addEventListener('fullscreenchange', () => {
+    if (horizontal?.entrou && !document.fullscreenElement) sairHorizontal();
+  });
+  window.addEventListener('resize', () => {
+    if (innerWidth > innerHeight) document.querySelectorAll('[data-vx="aviso-giro"]').forEach((el) => el.remove());
+  });
 
   // Na etapa 1, escolhe sozinho o formulário padrão da equipe. Só quando a ficha
   // ainda não tem formulário e uma vez por ficha: se a pessoa trocar, fica a escolha dela.
@@ -1214,6 +1472,8 @@
   function mudouRota() {
     if (!naVisita()) formularioEscolhidoPara = null;
     fecharTela();
+    fecharConfirmacao();
+    sairHorizontal();
     if (!emRascunhos()) {
       painel?.remove();
       painel = null;
@@ -1329,6 +1589,9 @@
     if (naVisita() && d?.unidade) void buscarPendentes(usuario);
     montarPilulas(naVisita() ? d : null);
     preSelecionarFormulario();
+    prepararListaUnidades();
+    montarGalerias();
+    montarAssinaturaHorizontal();
     atualizarTexto(popover?.querySelector('[data-vx="rascunho"]'), textoRascunho());
     const ajuste = popover?.querySelector('[data-vx="ajuste-nuvem"]');
     if (ajuste) ajuste.hidden = !d;
@@ -1353,10 +1616,22 @@
     '#vx-tela { position: fixed; border: 0; padding: 0; inset: 0; overflow: auto; z-index: 2147483646 }',
     '#vx-tela[data-vx-tela="inteira"] { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0 }',
     '#vx-tela[data-vx-tela="folha"] { max-width: min(100%, 580px); width: 100%; max-height: 80dvh; margin: auto auto 0; border-radius: 12px 12px 0 0 }',
-    '#vx-tela::backdrop { background: rgba(0,0,0,.55) }',
+    '#vx-tela::backdrop, #vx-confirmar::backdrop { background: rgba(0,0,0,.55) }',
+    '#vx-confirmar { border: 0; padding: 0; border-radius: 12px; width: min(calc(100% - 32px), 360px); z-index: 2147483647; pointer-events: auto }',
+    '[data-vx-galeria] { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem }',
+    '[data-vx-galeria] > * { margin-top: 0 !important }',
+    '[data-vx-galeria] > p { flex: 1 1 auto }',
+    '[data-vx-galeria] > :not(p):not([data-vx="ver-fotos"]) { flex-basis: 100% }',
+    '[data-vx-unidades] > div[aria-hidden="true"] { display: none !important }',
+    '[data-vx-unidades] [data-radix-select-viewport] { overflow-y: auto !important; touch-action: pan-y; overscroll-behavior: contain }',
+    '[data-vx-unidades] [data-vx-oculta], [data-vx-busca] p[hidden] { display: none !important }',
   ].join('\n');
   document.documentElement.append(estilo);
-  new MutationObserver(agendarInterface).observe(document.documentElement, { childList: true, subtree: true });
+  new MutationObserver(() => {
+    if (!window.document) return;
+    prepararListaUnidades();
+    agendarInterface();
+  }).observe(document.documentElement, { childList: true, subtree: true });
   window.addEventListener('scroll', posicionarPilulas, { passive: true, capture: true });
   window.addEventListener('resize', posicionarPilulas);
   window.addEventListener('storage', agendarInterface);

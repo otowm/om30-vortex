@@ -9,12 +9,14 @@ Instale o [Tampermonkey](https://www.tampermonkey.net/) no navegador e permita a
 
 ### [Vortex — rascunho persistente e offline](https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js)
 
-Versão **1.6.0**.
+Versão **1.7.0**.
 
 - Guarda até 30 rascunhos por usuário durante 30 dias. Abra **Rascunhos** na home ou na nuvenzinha para retomar, ver fotos ou excluir.
 - Permite reiniciar o horário de início para agora, escolher outro horário (no dia de hoje, até a hora atual) e descartar o rascunho.
 - Em Agendar, abre o formulário de “Novo Agendamento” como modal, em vez de no fim da página. Esc ou um clique fora recarregam a página para fechar.
-- Tocar numa miniatura do bloco de fotos/evidências abre a foto ampliada.
+- No bloco de fotos/evidências, **Ver fotos (N)** ao lado do título abre as fotos ampliadas. O X da miniatura e o **Remover** do visualizador pedem confirmação antes de excluir.
+- Na lista de unidades da Nova Visita, um campo de busca filtra as opções (sem diferenciar acentos e maiúsculas), e a lista não volta mais ao topo ao rolar no celular.
+- Na assinatura expandida, **Assinar na horizontal** gira a tela (Android, em tela cheia). Onde o navegador não deixa travar a orientação (iPhone, por exemplo), aparece “Gire o celular para a horizontal”. O traço não se perde ao girar.
 - Recupera as unidades do cache quando a busca falha. A pílula de pendências mostra os apontamentos da unidade e a data da última consulta.
 - Câmera em alta resolução: o app abria a câmera em 640×480; o script pede 1920×1440 e a foto sai com até 1600 px.
 - Na Nova Visita, o formulário "Relatório de Atendimento Técnico - Saúde" já vem escolhido.
@@ -24,7 +26,7 @@ Abra o sistema com internet antes de usar o modo offline, para preparar o cache.
 
 ### [Vortex — lançar visita no GLPI](https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js)
 
-Versão **1.9.0**.
+Versão **1.9.1**. A caixa "GLPI pendente" e as etiquetas de Minhas Visitas abrem na hora, a partir de uma cópia enxuta da lista de visitas guardada no aparelho (atualizada em segundo plano).
 
 - Prepara um chamado com os dados da visita, incluindo título, descrição, data, duração, localização, categoria e atores.
 - Usa o título “Tipo - Motivo - Unidade”, sem repetir motivo e data no corpo da descrição. Motivos longos são abreviados para respeitar os 255 caracteres do título.

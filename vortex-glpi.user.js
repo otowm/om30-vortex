@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — lançar visita no GLPI
 // @namespace    otowm.vortex
-// @version      1.9.0
+// @version      1.9.1
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js
@@ -590,12 +590,15 @@
     const fetchOriginal = pagina.fetch;
     pagina.fetch = async function (entrada, opcoes) {
       let finalizando = false;
+      let listando = null;
       try {
         const url = new URL(typeof entrada === 'string' ? entrada : entrada.url, location.href);
         const metodo = String(opcoes?.method || entrada?.method || 'GET').toUpperCase();
         finalizando = metodo === 'POST' && url.pathname === '/api/visitas' && location.pathname.startsWith('/nova-visita');
+        if (metodo === 'GET' && url.pathname === '/api/visitas' && !opcoes?.vxPropria) listando = url;
       } catch { /* entrada incomum: só repassa */ }
       const resposta = await fetchOriginal.apply(this, arguments);
+      if (listando && resposta.ok && typeof resposta.clone === 'function') aproveitarListaDoApp(listando, resposta.clone());
       if (finalizando && resposta.ok) {
         resposta.clone().json()
           .then((visita) => { if (visita?.id && !visita._queued) cartaoFinalizada(visita); })
@@ -664,24 +667,130 @@
     try {
       const resposta = await fetch('/api/auth/me', { credentials: 'same-origin' });
       const id = (await resposta.json())?.user?.id;
-      if (id) return id;
+      if (id) { usuarioMemo = id; return id; }
     } catch { /* offline: usa a sessão guardada pelo app */ }
     try { return JSON.parse(localStorage.getItem('vt_offline_session') || 'null')?.user?.id || null; } catch { return null; }
   }
 
-  async function listaVisitas() {
-    if (cacheVisitas && Date.now() - cacheVisitas.em < 2 * 60 * 1000) return cacheVisitas.visitas;
+  // Cópia enxuta da lista no aparelho (1.9.1): a lista inteira pesa ~900 KB e demora a chegar;
+  // guarda só o que o controle usa, nunca fotos nem assinaturas.
+  const CHAVE_CACHE_VISITAS = 'vxGlpiVisitasCache_v1';
+  const VALIDADE_VISITAS = 2 * 60 * 1000;
+  const LIMITE_CACHE_VISITAS = 1500000;
+  const CAMPOS_VISITA = ['id', 'tecnicoId', 'createdAt', 'deletedAt', '_queued', 'unidade', 'data', 'horaInicio'];
+  let usuarioMemo = null;
+  let estadoLista = ''; // '' | 'atualizando' | 'offline'
+
+  function enxuta(lista) {
+    if (!Array.isArray(lista)) return [];
+    return lista.filter((v) => v && v.id != null).map((v) => {
+      const o = {};
+      for (const campo of CAMPOS_VISITA) if (v[campo] != null && v[campo] !== '') o[campo] = v[campo];
+      return o;
+    });
+  }
+
+  function usuarioDaSessao() {
+    try { return JSON.parse(localStorage.getItem('vt_offline_session') || 'null')?.user?.id || null; } catch { return null; }
+  }
+
+  async function usuarioParaCopia() {
+    return usuarioDaSessao() || usuarioMemo || await usuarioAtual();
+  }
+
+  function lerCopiaVisitas(usuario) {
+    if (!usuario) return null;
+    try {
+      const copia = JSON.parse(localStorage.getItem(CHAVE_CACHE_VISITAS) || 'null');
+      if (!copia || copia.usuario !== usuario || !Array.isArray(copia.visitas) || !(Number(copia.em) > 0)) return null;
+      return { em: Number(copia.em), visitas: copia.visitas };
+    } catch { return null; }
+  }
+
+  function gravarCopiaVisitas(usuario, em, visitas) {
+    if (!usuario) return;
+    try {
+      let lista = enxuta(visitas);
+      let texto = JSON.stringify({ em, usuario, visitas: lista });
+      if (texto.length > LIMITE_CACHE_VISITAS) {
+        lista.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+        lista = lista.slice(0, Math.max(1, Math.floor(lista.length * LIMITE_CACHE_VISITAS / texto.length)));
+        texto = JSON.stringify({ em, usuario, visitas: lista });
+      }
+      localStorage.setItem(CHAVE_CACHE_VISITAS, texto);
+    } catch { /* cota cheia ou armazenamento bloqueado: segue sem cópia */ }
+  }
+
+  function repintarListas() {
+    try { repintarVinculos(); } catch (erro) { registrar('repintar visitas', erro); }
+  }
+
+  // Resposta do próprio app a GET /api/visitas: aproveita sem baixar de novo.
+  // Sem clienteId a lista é completa; com ele é parcial e só se mescla à cópia existente.
+  async function aproveitarListaDoApp(url, resposta) {
+    try {
+      const lista = enxuta(await resposta.json());
+      const usuario = await usuarioParaCopia();
+      if (!usuario) return;
+      if (!url.searchParams.has('clienteId')) {
+        cacheVisitas = { em: Date.now(), visitas: lista };
+        estadoLista = '';
+        gravarCopiaVisitas(usuario, cacheVisitas.em, lista);
+      } else {
+        const base = cacheVisitas || lerCopiaVisitas(usuario);
+        if (!base) return;
+        const porId = new Map(base.visitas.map((v) => [v.id, v]));
+        for (const v of lista) porId.set(v.id, v);
+        cacheVisitas = { em: base.em, visitas: [...porId.values()] };
+        gravarCopiaVisitas(usuario, base.em, cacheVisitas.visitas);
+      }
+      repintarListas();
+    } catch (erro) { registrar('aproveitar lista do app', erro); }
+  }
+
+  function buscarVisitas() {
     if (buscaVisitas) return buscaVisitas;
     // Mutações também chegam offline; não repetir a falha a cada desenho.
-    if (Date.now() - tentativaVisitas < 2 * 60 * 1000) return cacheVisitas?.visitas || null;
+    if (Date.now() - tentativaVisitas < VALIDADE_VISITAS) return Promise.resolve(cacheVisitas?.visitas || null);
     tentativaVisitas = Date.now();
     buscaVisitas = (async () => {
-      const resposta = await fetch('/api/visitas', { credentials: 'same-origin' });
+      const resposta = await fetch('/api/visitas', { credentials: 'same-origin', vxPropria: true });
       if (!resposta.ok) throw new Error('HTTP ' + resposta.status);
-      cacheVisitas = { em: Date.now(), visitas: await resposta.json() };
-      return cacheVisitas.visitas;
+      const lista = enxuta(await resposta.json());
+      cacheVisitas = { em: Date.now(), visitas: lista };
+      estadoLista = '';
+      gravarCopiaVisitas(await usuarioParaCopia(), cacheVisitas.em, lista);
+      return lista;
     })().finally(() => { buscaVisitas = null; });
     return buscaVisitas;
+  }
+
+  async function listaVisitas() {
+    if (cacheVisitas && Date.now() - cacheVisitas.em < VALIDADE_VISITAS) return cacheVisitas.visitas;
+    if (!cacheVisitas) {
+      let usuario = null;
+      try { usuario = await usuarioParaCopia(); } catch { /* sem usuário: sem cópia */ }
+      const copia = cacheVisitas ? null : lerCopiaVisitas(usuario);
+      if (copia) cacheVisitas = copia;
+    }
+    if (cacheVisitas) {
+      // Mostra a cópia agora e atualiza por trás.
+      if (!buscaVisitas && Date.now() - tentativaVisitas >= VALIDADE_VISITAS) {
+        estadoLista = 'atualizando';
+        buscarVisitas()
+          .catch((erro) => { estadoLista = 'offline'; registrar('atualizar visitas', erro); })
+          .finally(() => { if (estadoLista === 'atualizando') estadoLista = ''; repintarListas(); });
+      }
+      return cacheVisitas.visitas;
+    }
+    return buscarVisitas();
+  }
+
+  function notaDaLista() {
+    if (!cacheVisitas) return '';
+    if (estadoLista === 'atualizando') return 'atualizando…';
+    if (estadoLista === 'offline') return `sem conexão · cópia de ${horaLocal(cacheVisitas.em)}`;
+    return `atualizado às ${horaLocal(cacheVisitas.em)}`;
   }
 
   async function fichasPendentes() {
@@ -771,7 +880,7 @@
     const desenhar = () => {
       const lancados = GM_getValue('vxGlpiLancados', {});
       fichas = fichas.filter((v) => !(v.id in lancados));
-      caixa.querySelectorAll('[data-vx="item"], [data-vx="nota"], [data-vx="nota-servidor"]').forEach((el) => el.remove());
+      caixa.querySelectorAll('[data-vx="item"], [data-vx="nota"], [data-vx="nota-servidor"], [data-vx="nota-lista"]').forEach((el) => el.remove());
       const desde = new Date(inicioDoControle()).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
       titulo.textContent = fichas.length ? `GLPI pendente: ${fichas.length} ficha${fichas.length > 1 ? 's' : ''}` : `GLPI em dia (fichas desde ${desde})`;
       for (const visita of fichas.slice(0, MAX_ITENS)) {
@@ -818,6 +927,14 @@
       const em = GM_getValue('vxGlpiSincronizadoEm', 0);
       nota.textContent = (resto > 0 ? `+${resto} mais. ` : '') + (em ? `Sincronizado com o GLPI às ${horaLocal(em)}` : 'Abra o GLPI para sincronizar');
       caixa.appendChild(nota);
+      const notaLista = notaDaLista();
+      if (notaLista) {
+        const el = document.createElement('p');
+        el.setAttribute('data-vx', 'nota-lista');
+        el.className = 'text-xs text-muted-foreground';
+        el.textContent = 'Fichas: ' + notaLista;
+        caixa.appendChild(el);
+      }
       const servidor = linhaServidor();
       if (servidor) {
         const notaServidor = document.createElement('p');
@@ -827,7 +944,12 @@
         caixa.appendChild(notaServidor);
       }
     };
-    atualizarPendentes = () => { if (caixa.isConnected) desenhar(); };
+    atualizarPendentes = () => {
+      if (!caixa.isConnected) return;
+      desenhar();
+      // A lista pode ter mudado (cópia substituída pela atualização): recalcula as fichas.
+      fichasPendentes().then((novas) => { if (caixa.isConnected) { fichas = novas; desenhar(); } }).catch(() => {});
+    };
     desenhar();
   }
 
