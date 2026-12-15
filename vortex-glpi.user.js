@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — lançar visita no GLPI
 // @namespace    otowm.vortex
-// @version      1.8.2
+// @version      1.9.0
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js
@@ -12,6 +12,9 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
+// @connect      ts.net
 // @grant        unsafeWindow
 // @sandbox      JavaScript
 // ==/UserScript==
@@ -124,7 +127,56 @@
     return validas.reduce((melhor, o) => Math.abs(o.valor - segundos) < Math.abs(melhor.valor - segundos) ? o : melhor);
   }
 
-  if (typeof module !== 'undefined' && module.exports) module.exports = { montarLancamento, opcaoDuracao };
+  // ── 1b. Vínculos ficha↔chamado: regras de mesclagem (iguais às do servidor) ─
+  const ID_CHAMADO = /^[1-9]\d*$/;
+  const chamadoValido = (v) => {
+    const t = texto(v);
+    return ID_CHAMADO.test(t) ? t : t === 'manual' ? 'manual' : null;
+  };
+  const descartesValidos = (v) => [...new Set((Array.isArray(v) ? v : []).map(texto).filter((x) => ID_CHAMADO.test(x)))]
+    .sort((a, b) => Number(a) - Number(b));
+
+  // local/remoto: { chamado: 'N' | 'manual' | null, descartes: ['N'], atualizadoEm: ms }.
+  // Descartes = união; número nunca cai para 'manual'/vazio; entre números vence o
+  // atualizadoEm mais novo (empate: o maior número); 'manual' só preenche vazio;
+  // um chamado descartado não permanece como vínculo.
+  function mesclarVinculo(local, remoto) {
+    const a = { chamado: chamadoValido(local?.chamado), atualizadoEm: Number(local?.atualizadoEm) || 0 };
+    const b = { chamado: chamadoValido(remoto?.chamado), atualizadoEm: Number(remoto?.atualizadoEm) || 0 };
+    const descartes = descartesValidos([...descartesValidos(local?.descartes), ...descartesValidos(remoto?.descartes)]);
+    const numero = (x) => ID_CHAMADO.test(x.chamado || '');
+    let chamado;
+    if (numero(a) && numero(b)) {
+      if (a.chamado === b.chamado) chamado = a.chamado;
+      else if (a.atualizadoEm !== b.atualizadoEm) chamado = (a.atualizadoEm > b.atualizadoEm ? a : b).chamado;
+      else chamado = Number(a.chamado) > Number(b.chamado) ? a.chamado : b.chamado;
+    } else if (numero(a)) chamado = a.chamado;
+    else if (numero(b)) chamado = b.chamado;
+    else chamado = a.chamado === 'manual' || b.chamado === 'manual' ? 'manual' : null;
+    if (chamado && descartes.includes(chamado)) chamado = null;
+    return { chamado, descartes, atualizadoEm: Math.max(a.atualizadoEm, b.atualizadoEm) };
+  }
+
+  // https obrigatório, sem barra final; devolve '' se inválida.
+  function normalizarUrlServidor(valor) {
+    try {
+      const url = new URL(texto(valor));
+      if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return '';
+      return url.origin + url.pathname.replace(/\/+$/, '');
+    } catch { return ''; }
+  }
+
+  // Texto curto "Navegador · Sistema", sem identificadores pessoais.
+  function nomeAparelho(ua) {
+    ua = String(ua || '');
+    const navegador = /Edg(?:e|A|iOS)?\/\d/.test(ua) ? 'Edge' : /OPR\/|Opera/.test(ua) ? 'Opera' : /Firefox\/|FxiOS/.test(ua) ? 'Firefox'
+      : /Chrome\/|CriOS/.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Navegador';
+    const sistema = /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad|iPod/.test(ua) ? 'iOS'
+      : /Mac OS X|Macintosh/.test(ua) ? 'macOS' : /CrOS/.test(ua) ? 'ChromeOS' : /Linux|X11/.test(ua) ? 'Linux' : 'sistema desconhecido';
+    return `${navegador} · ${sistema}`;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) module.exports = { montarLancamento, opcaoDuracao, mesclarVinculo, normalizarUrlServidor, nomeAparelho };
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
   const pagina = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -339,6 +391,13 @@
       atualizar.disabled = !!sincronizacaoEmCurso;
       atualizar.onclick = () => sincronizarGlpi(true);
       sincronizacao.append(estado, atualizar);
+      const servidor = linhaServidor();
+      if (servidor) {
+        const linhaSrv = document.createElement('div');
+        linhaSrv.setAttribute('data-vx', 'servidor');
+        linhaSrv.textContent = servidor;
+        sincronizacao.append(linhaSrv);
+      }
       cartao.append(sincronizacao);
       if (!lista.length) {
         const vazio = document.createElement('div');
@@ -712,7 +771,7 @@
     const desenhar = () => {
       const lancados = GM_getValue('vxGlpiLancados', {});
       fichas = fichas.filter((v) => !(v.id in lancados));
-      caixa.querySelectorAll('[data-vx="item"], [data-vx="nota"]').forEach((el) => el.remove());
+      caixa.querySelectorAll('[data-vx="item"], [data-vx="nota"], [data-vx="nota-servidor"]').forEach((el) => el.remove());
       const desde = new Date(inicioDoControle()).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
       titulo.textContent = fichas.length ? `GLPI pendente: ${fichas.length} ficha${fichas.length > 1 ? 's' : ''}` : `GLPI em dia (fichas desde ${desde})`;
       for (const visita of fichas.slice(0, MAX_ITENS)) {
@@ -733,7 +792,7 @@
         const confirmar = (numero) => {
           const lancados = GM_getValue('vxGlpiLancados', {});
           lancados[visita.id] = numero;
-          GM_setValue('vxGlpiLancados', lancados);
+          gravarLancados(lancados, visita.id);
           fichas = fichas.filter((f) => f.id !== visita.id);
           desenhar();
         };
@@ -743,7 +802,7 @@
           acao('Não é', 'text-muted-foreground', () => {
             const descartes = GM_getValue('vxGlpiDescartesProvaveis', {});
             descartes[visita.id] = [...new Set([...(descartes[visita.id] || []), provavel.id])];
-            GM_setValue('vxGlpiDescartesProvaveis', descartes);
+            gravarDescartes(descartes, visita.id);
             desenhar();
           });
         } else {
@@ -759,6 +818,14 @@
       const em = GM_getValue('vxGlpiSincronizadoEm', 0);
       nota.textContent = (resto > 0 ? `+${resto} mais. ` : '') + (em ? `Sincronizado com o GLPI às ${horaLocal(em)}` : 'Abra o GLPI para sincronizar');
       caixa.appendChild(nota);
+      const servidor = linhaServidor();
+      if (servidor) {
+        const notaServidor = document.createElement('p');
+        notaServidor.setAttribute('data-vx', 'nota-servidor');
+        notaServidor.className = 'text-xs text-muted-foreground';
+        notaServidor.textContent = servidor;
+        caixa.appendChild(notaServidor);
+      }
     };
     atualizarPendentes = () => { if (caixa.isConnected) desenhar(); };
     desenhar();
@@ -859,7 +926,8 @@
     }
     observar(atualizarBotoes);
     observar(etiquetasDasVisitas);
-    window.addEventListener('focus', () => { atualizarBotoes(); atualizarPendentes(); etiquetasDasVisitas(); });
+    repintarVinculos = () => { atualizarBotoes(); atualizarPendentes(); etiquetasDasVisitas(); };
+    window.addEventListener('focus', repintarVinculos);
     abrirFichaDaUrl();
   }
 
@@ -941,6 +1009,7 @@
           }
         }
         const lancados = GM_getValue('vxGlpiLancados', {});
+        const alterados = [];
         const recentes = [];
         const chamados = [...encontrados.values()].sort((a, b) => b.aberturaIso.localeCompare(a.aberturaIso) || b.id - a.id);
         for (const c of chamados) {
@@ -949,13 +1018,14 @@
               registrar('marca duplicada: vínculo preservado', id);
               continue;
             }
+            if (String(lancados[id]) !== String(c.id)) alterados.push(id);
             lancados[id] = c.id;
           }
           if (!c.visitas.length && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(c.aberturaIso) && c.aberturaIso >= dia + ' 00:00') {
             recentes.push({ id: c.id, aberturaIso: c.aberturaIso, localizacao: c.localizacao });
           }
         }
-        await GM_setValue('vxGlpiLancados', lancados);
+        await gravarLancados(lancados, alterados);
         await GM_setValue('vxGlpiChamadosRecentes', recentes.slice(0, 300));
         await GM_setValue('vxGlpiSincronizadoEm', Date.now());
       } catch (erro) { registrar('sincronizar chamados', erro); }
@@ -1176,7 +1246,7 @@
       if (enviando.visitId) {
         const lancados = GM_getValue('vxGlpiLancados', {});
         lancados[enviando.visitId] = Number(criado);
-        GM_setValue('vxGlpiLancados', lancados);
+        gravarLancados(lancados, enviando.visitId);
       }
       // Não apaga uma segunda visita aberta enquanto o primeiro chamado era revisto.
       if (lerEstado('vxGlpiPendente')?.lancamento?.visitId === enviando.visitId) apagarEstado('vxGlpiPendente');
@@ -1415,7 +1485,313 @@
     observar(preencher);
   }
 
+  // ── 5. Sincronização opcional dos vínculos com um servidor ───────────────
+  // Sem GM vxSyncUrl/vxSyncToken nada disto roda: nenhuma fila, requisição ou timer.
+  // GM vxSyncFila = { [visitId]: atualizadoEm } guarda o que falta enviar.
+  const ATRASO_SYNC = 2000;
+  const MINIMO_INICIO = 30 * 1000;
+  const INTERVALO_FOCO = 5 * 60 * 1000;
+  const TTL_TRAVA = 2 * 60 * 1000;
+  const LOTE_SYNC = 500;
+  const TIMEOUT_SYNC = 10000;
+  const avisoSync = (etapa, erro) => console.warn('[vortex-sync]', etapa, erro);
+  let repintarVinculos = () => atualizarRascunhos();
+  let temporizadorSync = null;
+  let sincronizacaoServidor = null;
+  let refazerSync = false;
+  let ouvintesSync = false;
+
+  function configSync() {
+    const url = texto(GM_getValue('vxSyncUrl', ''));
+    const token = texto(GM_getValue('vxSyncToken', ''));
+    return url && token ? { url, token } : null;
+  }
+
+  // Leitura e escrita da fila na mesma volta do laço de eventos, sem await no meio:
+  // é o que impede perder marcações feitas por outro ponto do script.
+  function marcarSync(ids) {
+    if (!configSync()) return;
+    const lista = [...new Set([].concat(ids).map(texto).filter(Boolean))];
+    if (!lista.length) return;
+    const fila = GM_getValue('vxSyncFila', {});
+    const agora = Date.now();
+    // Sempre crescente por visita, para distinguir duas alterações no mesmo milissegundo.
+    for (const id of lista) fila[id] = Math.max(agora, (Number(fila[id]) || 0) + 1);
+    GM_setValue('vxSyncFila', fila);
+    agendarSync();
+  }
+
+  function gravarLancados(lancados, ids) {
+    const gravado = GM_setValue('vxGlpiLancados', lancados);
+    marcarSync(ids);
+    return gravado;
+  }
+
+  function gravarDescartes(descartes, ids) {
+    const gravado = GM_setValue('vxGlpiDescartesProvaveis', descartes);
+    marcarSync(ids);
+    return gravado;
+  }
+
+  function agendarSync(atraso = ATRASO_SYNC) {
+    clearTimeout(temporizadorSync);
+    temporizadorSync = setTimeout(() => { temporizadorSync = null; sincronizarServidor('mudanca'); }, atraso);
+  }
+
+  const lerCopia = (chave) => {
+    let local = 0;
+    try { local = Number(localStorage.getItem(chave)) || 0; } catch { /* usa GM */ }
+    return Math.max(local, Number(GM_getValue(chave, 0)) || 0);
+  };
+  const gravarCopia = (chave, valor) => {
+    try { localStorage.setItem(chave, String(valor)); } catch { /* usa GM */ }
+    GM_setValue(chave, valor);
+  };
+
+  // Trava entre abas (localStorage na mesma origem, GM entre os dois domínios).
+  function pegarTrava(agora) {
+    if (agora - lerCopia('vxSyncTrava') < TTL_TRAVA) return false;
+    gravarCopia('vxSyncTrava', agora);
+    return true;
+  }
+  function soltarTrava(agora) {
+    if (lerCopia('vxSyncTrava') === agora) gravarCopia('vxSyncTrava', 0);
+  }
+
+  function pedidoServidor(metodo, caminho, corpo, cfg, comAuth = true) {
+    return new Promise((ok, falhar) => {
+      if (typeof GM_xmlhttpRequest !== 'function') { falhar(new Error('GM_xmlhttpRequest indisponível')); return; }
+      const headers = { Accept: 'application/json' };
+      if (corpo != null) headers['Content-Type'] = 'application/json';
+      if (comAuth) headers.Authorization = 'Bearer ' + cfg.token;
+      const erro = (mensagem, status) => Object.assign(new Error(mensagem), { status });
+      try {
+        GM_xmlhttpRequest({
+          method: metodo, url: cfg.url + caminho, headers, anonymous: true, timeout: TIMEOUT_SYNC,
+          data: corpo != null ? JSON.stringify(corpo) : undefined,
+          onload: (r) => {
+            const status = Number(r.status);
+            if (status < 200 || status >= 300) { falhar(erro('HTTP ' + status, status)); return; }
+            let json = null;
+            try { json = JSON.parse(r.responseText); } catch { /* validado por quem chama */ }
+            ok({ status, json });
+          },
+          onerror: () => falhar(erro('rede indisponível')),
+          ontimeout: () => falhar(erro('tempo esgotado')),
+          onabort: () => falhar(erro('pedido cancelado')),
+        });
+      } catch (e) { falhar(e); }
+    });
+  }
+
+  function lerVinculos(json) {
+    if (!json || !Array.isArray(json.vinculos)) throw new Error('Resposta do servidor inválida');
+    return json.vinculos.filter((v) => v && texto(v.visitId)).map((v) => ({
+      visitId: texto(v.visitId), chamado: chamadoValido(v.chamado), descartes: descartesValidos(v.descartes),
+      atualizadoEm: Number(v.atualizadoEm) || 0, alteradoEm: Number(v.alteradoEm) || 0,
+    }));
+  }
+
+  // Aplica a mesma mesclagem do servidor ao estado local; devolve se algo mudou.
+  // Tudo numa volta só (sem await) para não atropelar gravações concorrentes.
+  function aplicarVinculos(vinculos) {
+    if (!vinculos.length) return false;
+    const lancados = GM_getValue('vxGlpiLancados', {});
+    const descartes = GM_getValue('vxGlpiDescartesProvaveis', {});
+    const fila = GM_getValue('vxSyncFila', {});
+    let mudouLancados = false;
+    let mudouDescartes = false;
+    for (const v of vinculos) {
+      const id = v.visitId;
+      const antes = { chamado: lancados[id], descartes: descartes[id], atualizadoEm: fila[id] };
+      const m = mesclarVinculo(antes, v);
+      const chamado = m.chamado === null ? undefined : m.chamado === 'manual' ? 'manual' : Number(m.chamado);
+      if (String(antes.chamado ?? '') !== String(chamado ?? '')) {
+        if (chamado === undefined) delete lancados[id]; else lancados[id] = chamado;
+        mudouLancados = true;
+      }
+      if (descartesValidos(antes.descartes).join() !== m.descartes.join()) {
+        if (m.descartes.length) descartes[id] = m.descartes.map(Number); else delete descartes[id];
+        mudouDescartes = true;
+      }
+    }
+    if (mudouLancados) GM_setValue('vxGlpiLancados', lancados);
+    if (mudouDescartes) GM_setValue('vxGlpiDescartesProvaveis', descartes);
+    return mudouLancados || mudouDescartes;
+  }
+
+  function itensDaFila(ids, fila) {
+    const lancados = GM_getValue('vxGlpiLancados', {});
+    const descartes = GM_getValue('vxGlpiDescartesProvaveis', {});
+    return ids.map((id) => ({
+      visitId: id, chamado: chamadoValido(lancados[id]), descartes: descartesValidos(descartes[id]), atualizadoEm: fila[id],
+    }));
+  }
+
+  async function enviarFila(cfg) {
+    const fila = GM_getValue('vxSyncFila', {});
+    const ids = Object.keys(fila);
+    let enviados = 0;
+    let mudou = false;
+    for (let i = 0; i < ids.length; i += LOTE_SYNC) {
+      const itens = itensDaFila(ids.slice(i, i + LOTE_SYNC), fila);
+      const resposta = await pedidoServidor('POST', '/vinculos', { aparelho: nomeAparelho(navigator.userAgent), itens }, cfg);
+      const finais = lerVinculos(resposta.json);
+      // Primeiro mescla (usa o atualizadoEm ainda na fila), depois confirma.
+      if (aplicarVinculos(finais)) mudou = true;
+      const confirmados = new Set(finais.map((v) => v.visitId));
+      const atual = GM_getValue('vxSyncFila', {});
+      for (const item of itens) {
+        // Alteração feita durante o envio tem atualizadoEm novo e continua na fila.
+        if (confirmados.has(item.visitId) && atual[item.visitId] === item.atualizadoEm) { delete atual[item.visitId]; enviados++; }
+      }
+      GM_setValue('vxSyncFila', atual);
+    }
+    return { enviados, mudou };
+  }
+
+  async function puxarServidor(cfg) {
+    let cursor = Number(GM_getValue('vxSyncCursor', 0)) || 0;
+    let recebidos = 0;
+    let mudou = false;
+    for (let pagina = 0; pagina < 100; pagina++) {
+      const resposta = await pedidoServidor('GET', '/vinculos?desde=' + cursor, null, cfg);
+      const vinculos = lerVinculos(resposta.json);
+      recebidos += vinculos.length;
+      if (aplicarVinculos(vinculos)) mudou = true;
+      const maior = vinculos.reduce((m, v) => Math.max(m, v.alteradoEm), cursor);
+      const avancou = maior > cursor;
+      if (avancou) { cursor = maior; GM_setValue('vxSyncCursor', cursor); }
+      if (!resposta.json.maisPaginas) return { recebidos, mudou };
+      if (!avancou) throw new Error('Paginação do servidor sem avanço');
+    }
+    throw new Error('Paginação do servidor: mais de 100 páginas');
+  }
+
+  // motivo: inicio (≥30 s da última tentativa), foco (≥5 min), mudanca e manual (sem mínimo).
+  function sincronizarServidor(motivo = 'foco') {
+    const cfg = configSync();
+    if (!cfg) return Promise.resolve({ ok: false, motivo: 'desligado' });
+    if (GM_getValue('vxSyncErro', '') === 'token') return Promise.resolve({ ok: false, motivo: 'token' });
+    if (sincronizacaoServidor) {
+      if (motivo === 'mudanca') refazerSync = true;
+      return sincronizacaoServidor;
+    }
+    const agora = Date.now();
+    const minimo = motivo === 'foco' ? INTERVALO_FOCO : motivo === 'inicio' ? MINIMO_INICIO : 0;
+    if (minimo && agora - lerCopia('vxSyncTentativaEm') < minimo) return Promise.resolve({ ok: false, motivo: 'recente' });
+    if (!pegarTrava(agora)) {
+      if (motivo === 'mudanca') agendarSync(10000);
+      return Promise.resolve({ ok: false, motivo: 'ocupado' });
+    }
+    gravarCopia('vxSyncTentativaEm', agora);
+    sincronizacaoServidor = (async () => {
+      try {
+        const enviado = await enviarFila(cfg);
+        const puxado = await puxarServidor(cfg);
+        GM_setValue('vxSyncOkEm', Date.now());
+        GM_deleteValue('vxSyncFalhaEm');
+        return { ok: true, enviados: enviado.enviados, recebidos: puxado.recebidos, mudou: enviado.mudou || puxado.mudou };
+      } catch (erro) {
+        if (erro?.status === 401) {
+          GM_setValue('vxSyncErro', 'token');
+          avisoSync('token recusado pelo servidor', erro);
+          return { ok: false, motivo: 'token' };
+        }
+        avisoSync('falha ao sincronizar (a fila continua)', erro);
+        GM_setValue('vxSyncFalhaEm', Date.now());
+        return { ok: false, motivo: 'rede' };
+      }
+    })().then((resultado) => {
+      soltarTrava(agora);
+      sincronizacaoServidor = null;
+      try { repintarVinculos(); } catch (erro) { avisoSync('repintar', erro); }
+      if (refazerSync) { refazerSync = false; agendarSync(); }
+      return resultado;
+    });
+    return sincronizacaoServidor;
+  }
+
+  function linhaServidor() {
+    if (!texto(GM_getValue('vxSyncUrl', ''))) return '';
+    if (GM_getValue('vxSyncErro', '') === 'token') return 'Servidor: token recusado';
+    const pendentes = Object.keys(GM_getValue('vxSyncFila', {})).length;
+    const ok = Number(GM_getValue('vxSyncOkEm', 0)) || 0;
+    const falha = Number(GM_getValue('vxSyncFalhaEm', 0)) || 0;
+    if (falha && falha >= ok) return `Servidor: sem conexão (${pendentes} pendente${pendentes === 1 ? '' : 's'})`;
+    return ok ? `Servidor: sincronizado às ${horaLocal(ok)}` : 'Servidor: aguardando a primeira sincronização';
+  }
+
+  async function configurarSincronizacao() {
+    const urlAtual = texto(GM_getValue('vxSyncUrl', ''));
+    const entrada = window.prompt('Endereço do servidor de sincronização (https://…).\nDeixe vazio para desligar.', urlAtual);
+    if (entrada === null) return;
+    if (!texto(entrada)) {
+      for (const chave of ['vxSyncUrl', 'vxSyncToken', 'vxSyncErro', 'vxSyncFila', 'vxSyncCursor', 'vxSyncOkEm', 'vxSyncFalhaEm']) GM_deleteValue(chave);
+      window.alert('Sincronização desligada.');
+      return;
+    }
+    const url = normalizarUrlServidor(entrada);
+    if (!url) { window.alert('Endereço inválido. Use um endereço https://, sem parâmetros.'); return; }
+    const token = window.prompt('Token de acesso do servidor:', texto(GM_getValue('vxSyncToken', '')));
+    if (token === null) return;
+    if (!texto(token)) { window.alert('Informe o token.'); return; }
+    const cfg = { url, token: texto(token) };
+    try {
+      const saude = await pedidoServidor('GET', '/saude', null, cfg, false);
+      if (saude.json?.ok !== true) { window.alert('O endereço respondeu, mas não é o servidor de sincronização.'); return; }
+      await pedidoServidor('GET', '/vinculos?desde=' + Date.now(), null, cfg);
+    } catch (erro) {
+      window.alert(erro?.status === 401 ? 'Token recusado pelo servidor.' : 'Não consegui falar com o servidor: ' + (erro?.message || 'erro desconhecido') + '.');
+      return;
+    }
+    const trocou = url !== urlAtual;
+    GM_setValue('vxSyncUrl', url);
+    GM_setValue('vxSyncToken', cfg.token);
+    GM_deleteValue('vxSyncErro');
+    GM_deleteValue('vxSyncFalhaEm');
+    if (trocou) {
+      // Servidor novo: recomeça do zero e envia tudo o que já existe neste aparelho.
+      GM_deleteValue('vxSyncCursor');
+      const ids = new Set([...Object.keys(GM_getValue('vxGlpiLancados', {})), ...Object.keys(GM_getValue('vxGlpiDescartesProvaveis', {}))]);
+      marcarSync([...ids]);
+      clearTimeout(temporizadorSync);
+    }
+    window.alert('Sincronização configurada.');
+    iniciarSincronizacao();
+    sincronizarServidor('manual');
+  }
+
+  async function sincronizarAgora() {
+    if (!configSync()) { window.alert('A sincronização não está configurada. Use "Configurar sincronização".'); return; }
+    const r = await sincronizarServidor('manual');
+    window.alert(r.ok ? `Sincronizado: ${r.enviados} enviada(s), ${r.recebidos} recebida(s).`
+      : r.motivo === 'token' ? 'Token recusado. Use "Configurar sincronização" para informar o token certo.'
+        : r.motivo === 'ocupado' ? 'Outra aba já está sincronizando. Tente de novo em instantes.'
+          : 'Sem conexão com o servidor. As alterações continuam na fila.');
+  }
+
+  function iniciarSincronizacao() {
+    if (ouvintesSync || !configSync()) return;
+    ouvintesSync = true;
+    sincronizarServidor('inicio');
+    window.addEventListener('focus', () => sincronizarServidor('foco'));
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sincronizarServidor('foco'); });
+    // O mínimo de 5 min é aplicado dentro do ciclo; aqui só acorda a cada minuto.
+    setInterval(() => { if (document.visibilityState !== 'hidden') sincronizarServidor('foco'); }, 60 * 1000);
+  }
+
+  function registrarMenu() {
+    if (typeof GM_registerMenuCommand !== 'function') return;
+    try {
+      GM_registerMenuCommand('Configurar sincronização', configurarSincronizacao);
+      GM_registerMenuCommand('Sincronizar agora', sincronizarAgora);
+    } catch (erro) { avisoSync('menu', erro); }
+  }
+
   guardarRascunhos(rascunhos());
+  registrarMenu();
   if (location.hostname === 'vortexom30.replit.app') iniciarVortex();
   if (location.hostname === 'suporte.om30.cloud') iniciarGlpi();
+  iniciarSincronizacao();
 })();

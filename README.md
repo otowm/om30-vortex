@@ -24,7 +24,7 @@ Abra o sistema com internet antes de usar o modo offline, para preparar o cache.
 
 ### [Vortex — lançar visita no GLPI](https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js)
 
-Versão **1.8.2**.
+Versão **1.9.0**.
 
 - Prepara um chamado com os dados da visita, incluindo título, descrição, data, duração, localização, categoria e atores.
 - Usa o título “Tipo - Motivo - Unidade”, sem repetir motivo e data no corpo da descrição. Motivos longos são abreviados para respeitar os 255 caracteres do título.
@@ -32,6 +32,8 @@ Versão **1.8.2**.
 - Abre o GLPI imediatamente, enquanto consulta a ficha no Vortex. A tela fica bloqueada com um indicador de carregamento até o chamado estar pronto para revisão.
 - Salva rascunhos do GLPI e permite continuar o preenchimento depois.
 - Mostra pendências e vínculos com chamados em Minhas Visitas.
+- Sincronização opcional entre aparelhos: no menu do Tampermonkey, **Configurar sincronização** pede o endereço `https://` do servidor e o token (testa a conexão antes de salvar); **Sincronizar agora** força um ciclo. Os vínculos ficha↔chamado e os descartes de “provável” são enviados ao servidor após alguns segundos de qualquer mudança e puxados ao abrir, ao voltar à aba (no máximo a cada 5 minutos) e ao sincronizar.
+- Sem servidor configurado, nada muda e nenhuma requisição é feita. Falhas de rede só mantêm a fila e aparecem como “Servidor: sem conexão (N pendentes)” ao lado da hora de sincronização; token recusado para as tentativas até reconfigurar. O script tem `@connect ts.net` (Tailscale); outro domínio exige permitir o acesso quando o Tampermonkey perguntar.
 - Inclui “Ficha Vortex: ID”, com o ID clicável. O link filtra o Histórico pela data e pelo nome da unidade; com o script ativo no Vortex, tenta abrir a ficha correspondente.
 
 Revise os dados e clique em **Adicionar** no GLPI. O script não envia o chamado automaticamente.
