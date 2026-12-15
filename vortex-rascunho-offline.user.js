@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.7.0
+// @version      1.8.0
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
-// @description  Guarda e retoma rascunhos da Nova Visita, já escolhe o Relatório de Atendimento Técnico - Saúde, recupera unidades offline, busca e corrige a rolagem da lista de unidades no toque, mostra as fotos por "Ver fotos" e confirma antes de excluir, permite assinar na horizontal, mostra apontamentos pendentes e tira fotos da câmera em alta resolução. Permite escolher o horário de início, abre o Novo Agendamento em modal, prepara o offline e direciona o login para o cliente.
+// @description  Guarda e retoma rascunhos da Nova Visita, já escolhe o Relatório de Atendimento Técnico - Saúde, recupera unidades offline, busca e corrige a rolagem da lista de unidades no toque, mostra as fotos por "Ver fotos" e confirma antes de excluir, permite assinar na horizontal, mostra apontamentos pendentes, guarda no aparelho uma base das visitas, apontamentos e resoluções (Histórico abre na hora), mostra o histórico da unidade na Nova Visita com ação de resolver apontamentos e tira fotos da câmera em alta resolução. Permite escolher o horário de início, abre o Novo Agendamento em modal, prepara o offline e direciona o login para o cliente.
 // @match        https://vortexom30.replit.app/*
 // @run-at       document-start
 // @grant        none
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.7.0';
+  const VERSAO = '1.8.0';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -400,6 +400,21 @@
     if (metodo === 'GET' && url.pathname === '/api/cadastros/efetivos') {
       return cadastrosComCache(entrada, opcoes, url, redeOriginal.bind(this));
     }
+    // Mutação: a cópia anterior deixa de valer para a tela até ser buscada de novo.
+    if (metodo !== 'GET' && metodo !== 'HEAD' && url.pathname.startsWith('/api/')) mutadoEm = Date.now();
+    const alvoBase = metodo === 'GET' ? rotaDaBase(url) : null;
+    if (alvoBase) {
+      // Só consultas do React Query (com signal) recebem a cópia; impressão,
+      // GLPI e buscas próprias vão sempre à rede.
+      const sinal = opcoes?.signal ?? entrada?.signal;
+      if (sinal && !opcoes?.vxPropria && alvoBase.swr) {
+        try {
+          const copia = await servirCopia(url, alvoBase);
+          if (copia) return copia;
+        } catch (erro) { console.warn('[vortex-us] base local:', erro); }
+      }
+      return buscarECapturar(this, arguments, url, alvoBase, Boolean(sinal));
+    }
     const envio = metodo === 'POST' && url.pathname === '/api/visitas';
     // Ht passa JSON em init.body. O clone também cobre um Request com corpo.
     const corpo = envio && opcoes?.body == null && typeof entrada?.clone === 'function'
@@ -412,6 +427,7 @@
     } catch (erro) {
       if (auth && !(opcoes?.signal ?? entrada?.signal)?.aborted) {
         usarSessaoOffline = true;
+        avisarUsuario();
         agendarInterface();
       }
       throw erro;
@@ -444,6 +460,7 @@
 
   function definirUsuario(usuario) {
     usuarioOnline = usuario;
+    avisarUsuario();
     agendarInterface();
   }
 
@@ -451,6 +468,300 @@
     if (!redeOriginal || consultandoUsuario || !navigator.onLine || usuarioOnline !== undefined) return;
     consultandoUsuario = true;
     void fetch('/api/auth/me', { credentials: 'same-origin' }).catch(() => {});
+  }
+
+  const esperandoUsuario = [];
+  function avisarUsuario() {
+    if (usuarioAtual() === undefined) return;
+    for (const ok of esperandoUsuario.splice(0)) ok(usuarioAtual());
+  }
+
+  function esperarUsuario() {
+    const atual = usuarioAtual();
+    if (atual !== undefined) return Promise.resolve(atual);
+    return new Promise((ok) => {
+      esperandoUsuario.push(ok);
+      setTimeout(() => ok(usuarioAtual()), 15000);
+    });
+  }
+
+  // ── Base local (IndexedDB vx-base) ────────────────────────────────────────
+  // Cópia das listas que o app busca (visitas, histórico, apontamentos e
+  // resoluções), por usuário + escopo da consulta (clienteId da URL ou __all__),
+  // sem data URLs e válida por 7 dias. Serve o painel "Histórico desta unidade"
+  // e, nas consultas do React Query ao Histórico e à lista de visitas, responde
+  // na hora com a cópia e atualiza por trás (o QueryClient é invalidado quando
+  // chega algo diferente).
+  const VALIDADE_BASE = 7 * DIA;
+  const ROTAS_BASE = new Set(['/api/visitas', '/api/historico-visitas', '/api/apontamentos', '/api/resolucoes']);
+  const DATA_URL = /^data:[a-z]+\/[-+.\w]+[;,]/i;
+  const MAX_HISTORICO = 30;
+  const bancoBase = abrirBanco('vx-base', (db) => {
+    db.createObjectStore('respostas', { keyPath: 'chave' }).createIndex('porEm', 'em');
+    db.createObjectStore('fila', { keyPath: 'id' });
+  });
+  const baseMemoria = new Map();
+  const escoposCarregados = new Map();
+  const validadoEm = new Map();
+  const revalidando = new Map();
+  const emVoo = new Map();
+  let mutadoEm = 0;
+  let versaoBase = 0;
+  let copiaHistorico = null;
+  let clienteQueryAchado = null;
+
+  function rotaDaBase(url) {
+    if (!ROTAS_BASE.has(url.pathname)) return null;
+    const params = new URLSearchParams(url.search);
+    const cliente = params.get('clienteId');
+    // "?clienteId=" vazio é a consulta global do boletim (admin): fica de fora.
+    if (cliente === '') return null;
+    params.delete('clienteId');
+    params.sort();
+    const consulta = params.toString();
+    const rota = url.pathname + (consulta ? '?' + consulta : '');
+    const swr = (url.pathname === '/api/historico-visitas' && !params.has('imprimir')) || rota === '/api/visitas';
+    return { escopo: cliente || '__all__', rota, swr };
+  }
+
+  const chaveBase = (userId, alvo) => userId + '|' + alvo.escopo + '|' + alvo.rota;
+  const escopoApi = () => lerAtivo() || '__all__';
+  const comEscopo = (rota, escopo) => escopo === '__all__' ? rota : rota + (rota.includes('?') ? '&' : '?') + 'clienteId=' + encodeURIComponent(escopo);
+
+  function semDataUrls(valor) {
+    if (typeof valor === 'string') return DATA_URL.test(valor) ? '' : valor;
+    if (Array.isArray(valor)) return valor.filter((v) => !(typeof v === 'string' && DATA_URL.test(v))).map(semDataUrls);
+    if (valor && typeof valor === 'object') {
+      const limpo = {};
+      for (const [k, v] of Object.entries(valor)) limpo[k] = semDataUrls(v);
+      return limpo;
+    }
+    return valor;
+  }
+
+  function mudouBase() {
+    versaoBase++;
+    agendarInterface();
+  }
+
+  async function gravarBase(userId, alvo, dados, em) {
+    const registro = { chave: chaveBase(userId, alvo), userId: String(userId), escopo: alvo.escopo, rota: alvo.rota, em, dados: semDataUrls(dados) };
+    const atual = baseMemoria.get(registro.chave);
+    if (atual && atual.em > em) return atual;
+    baseMemoria.set(registro.chave, registro);
+    mudouBase();
+    const db = await bancoBase();
+    await operar(db, 'respostas', 'readwrite', (store) => {
+      store.put(registro);
+      if (!alvo.rota.startsWith('/api/historico-visitas')) return;
+      // Cada filtro/página do Histórico é uma cópia: guarda só as mais recentes.
+      const prefixo = userId + '|' + alvo.escopo + '|/api/historico-visitas';
+      const req = store.getAll(IDBKeyRange.bound(prefixo, prefixo + '￿'));
+      req.onsuccess = () => {
+        for (const velho of req.result.sort((a, b) => b.em - a.em).slice(MAX_HISTORICO)) {
+          store.delete(velho.chave);
+          baseMemoria.delete(velho.chave);
+        }
+      };
+    });
+    return registro;
+  }
+
+  async function lerBase(chave) {
+    if (baseMemoria.has(chave)) return baseMemoria.get(chave);
+    const registro = await operar(await bancoBase(), 'respostas', 'readonly', (store) => store.get(chave));
+    if (registro && !baseMemoria.has(chave)) baseMemoria.set(chave, registro);
+    return baseMemoria.get(chave) || null;
+  }
+
+  async function apagarBase(chave) {
+    baseMemoria.delete(chave);
+    mudouBase();
+    await operar(await bancoBase(), 'respostas', 'readwrite', (store) => store.delete(chave));
+  }
+
+  function carregarEscopo(userId, escopo) {
+    const prefixo = userId + '|' + escopo + '|';
+    if (!escoposCarregados.has(prefixo)) {
+      escoposCarregados.set(prefixo, (async () => {
+        const db = await bancoBase();
+        const registros = await operar(db, 'respostas', 'readonly', (store) => store.getAll(IDBKeyRange.bound(prefixo, prefixo + '￿')));
+        for (const r of registros) {
+          if (!baseMemoria.has(r.chave) || baseMemoria.get(r.chave).em < r.em) baseMemoria.set(r.chave, r);
+        }
+        mudouBase();
+      })().catch((erro) => {
+        escoposCarregados.delete(prefixo);
+        console.warn('[vortex-us] base local:', erro);
+      }));
+    }
+    return escoposCarregados.get(prefixo);
+  }
+
+  async function limparBase() {
+    const limite = Date.now() - VALIDADE_BASE;
+    const db = await bancoBase();
+    await operar(db, 'respostas', 'readwrite', (store) => {
+      const req = store.index('porEm').openKeyCursor(IDBKeyRange.upperBound(limite, true));
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        store.delete(cursor.primaryKey);
+        cursor.continue();
+      };
+    });
+    await operar(db, 'fila', 'readwrite', (store) => {
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        if (cursor.value.estado !== 'pendente' && cursor.value.estado !== 'enviando' && cursor.value.criadoEm < limite) cursor.delete();
+        cursor.continue();
+      };
+    });
+  }
+
+  // Resposta ok de uma rota da base: o app recebe a original, a cópia sai de um clone.
+  async function buscarECapturar(contexto, args, url, alvo, doApp) {
+    let concluir;
+    const pronto = new Promise((ok) => { concluir = ok; });
+    const usuarioAntes = usuarioAtual();
+    const chaveAntes = usuarioAntes ? chaveBase(usuarioAntes.id, alvo) : null;
+    if (chaveAntes) emVoo.set(chaveAntes, pronto);
+    try {
+      const resposta = await redeOriginal.apply(contexto, args);
+      if (doApp && alvo.rota.startsWith('/api/historico-visitas')) {
+        copiaHistorico = null;
+        agendarInterface();
+      }
+      if (resposta.ok && typeof resposta.clone === 'function') {
+        const clone = resposta.clone();
+        void esperarUsuario().then(async (usuario) => {
+          if (!usuario) return;
+          await gravarBase(usuario.id, alvo, await clone.json(), Date.now());
+          validadoEm.set(chaveBase(usuario.id, alvo), Date.now());
+        }).catch(() => {}).finally(concluir);
+      } else concluir();
+      return resposta;
+    } catch (erro) {
+      concluir();
+      throw erro;
+    } finally {
+      void pronto.then(() => {
+        if (chaveAntes && emVoo.get(chaveAntes) === pronto) emVoo.delete(chaveAntes);
+        agendarInterface();
+      });
+    }
+  }
+
+  // QueryClient do app: o QueryClientProvider é um dos primeiros componentes
+  // abaixo da raiz React (#root, createRoot). Sem ele a cópia não é servida.
+  function clienteQuery() {
+    if (clienteQueryAchado) return clienteQueryAchado;
+    const raiz = document.getElementById('root');
+    const chave = raiz && Object.keys(raiz).find((k) => k.startsWith('__reactContainer$'));
+    const fila = chave ? [raiz[chave]] : [];
+    for (let vistos = 0; fila.length && vistos < 200; vistos++) {
+      const no = fila.shift();
+      const cliente = no?.memoizedProps?.client;
+      if (cliente && typeof cliente.invalidateQueries === 'function' && typeof cliente.getQueryCache === 'function') {
+        clienteQueryAchado = cliente;
+        return cliente;
+      }
+      if (no?.child) fila.push(no.child);
+      if (no?.sibling) fila.push(no.sibling);
+    }
+    return null;
+  }
+
+  function invalidarNoApp(alvo) {
+    const cliente = clienteQuery();
+    if (!cliente) return;
+    const historico = alvo.rota.startsWith('/api/historico-visitas');
+    try {
+      void Promise.resolve(cliente.invalidateQueries({
+        predicate: (q) => {
+          const [k0, k1] = q.queryKey || [];
+          if (historico) return k0 === '/api/historico-visitas';
+          return k0 === '/api/visitas' && (k1 === undefined || (typeof k1 === 'object' && k1 !== null));
+        },
+      })).catch(() => {});
+    } catch (erro) { console.warn('[vortex-us] invalidar consulta:', erro); }
+  }
+
+  function respostaCopia(dados, em) {
+    return new Response(JSON.stringify(dados), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Vx-Copia': String(em) },
+    });
+  }
+
+  function marcarHistorico(chave, estado, em) {
+    if (copiaHistorico?.chave !== chave) return;
+    copiaHistorico = { chave, estado, em: em ?? copiaHistorico.em };
+    agendarInterface();
+  }
+
+  async function servirCopia(url, alvo) {
+    const usuario = usuarioAtual();
+    if (!usuario || !clienteQuery()) return null;
+    const chave = chaveBase(usuario.id, alvo);
+    const registro = await lerBase(chave);
+    if (!registro || Date.now() - registro.em > VALIDADE_BASE || registro.em < mutadoEm) return null;
+    const recente = Date.now() - (validadoEm.get(chave) || 0) < 60000;
+    if (alvo.rota.startsWith('/api/historico-visitas')) {
+      copiaHistorico = { chave, estado: recente ? 'atualizado' : 'atualizando', em: registro.em };
+      agendarInterface();
+    }
+    if (!recente) void revalidar(url, alvo, chave, usuario.id, registro);
+    return respostaCopia(registro.dados, registro.em);
+  }
+
+  function revalidar(url, alvo, chave, userId, anterior) {
+    if (revalidando.has(chave)) return revalidando.get(chave);
+    const tarefa = (async () => {
+      let resposta;
+      try {
+        resposta = await redeOriginal.call(window, url.href, { credentials: 'same-origin' });
+      } catch {
+        marcarHistorico(chave, 'copia');
+        return;
+      }
+      if (!resposta.ok) {
+        if (resposta.status < 500) {
+          // Sessão vencida ou acesso negado: a tela precisa ver a resposta real.
+          await apagarBase(chave);
+          invalidarNoApp(alvo);
+        } else marcarHistorico(chave, 'copia');
+        return;
+      }
+      const dados = await resposta.json();
+      const antes = JSON.stringify(anterior.dados);
+      const registro = await gravarBase(userId, alvo, dados, Date.now());
+      validadoEm.set(chave, Date.now());
+      marcarHistorico(chave, 'atualizado', registro.em);
+      if (JSON.stringify(registro.dados) !== antes) invalidarNoApp(alvo);
+    })().catch((erro) => {
+      console.warn('[vortex-us] atualizar cópia:', erro);
+      marcarHistorico(chave, 'copia');
+    }).finally(() => revalidando.delete(chave));
+    revalidando.set(chave, tarefa);
+    return tarefa;
+  }
+
+  // Busca própria (painel): passa pelo fetch da página, então a captura grava.
+  const tentativasBase = new Map();
+  function atualizarBaseDoPainel(usuario, escopo, forcar) {
+    if (!usuario || !navigator.onLine) return;
+    for (const rota of ['/api/apontamentos', '/api/resolucoes', '/api/visitas']) {
+      const chave = chaveBase(usuario.id, { escopo, rota });
+      const registro = baseMemoria.get(chave);
+      const forcada = forcar?.includes(rota);
+      if (!forcada && registro && Date.now() - registro.em < 5 * 60000) continue;
+      if (emVoo.has(chave) || (!forcada && Date.now() - (tentativasBase.get(chave) || 0) < 60000)) continue;
+      tentativasBase.set(chave, Date.now());
+      void fetch(comEscopo(rota, escopo), { credentials: 'same-origin' }).catch(() => {});
+    }
   }
 
   const tentativasPendentes = new Map();
@@ -499,6 +810,163 @@
     const dados = (memoria?.atualizadoEm || 0) > (local?.atualizadoEm || 0) ? memoria : local;
     const nome = normalizar(unidade);
     return { ...dados, itens: (dados?.itens || []).filter((a) => normalizar(a.unidade) === nome) };
+  }
+
+  // ── Resolver apontamento (POST /api/resolucoes) e fila offline ───────────
+  // Corpo igual ao do formulário nativo de /resolucoes (bundle index-b-3QSy78):
+  // registradoPor* e clienteId vêm do usuário da sessão; sem sistema/módulo o
+  // app manda null. A URL recebe ?clienteId= do cliente ativo, como o Kt do app.
+  // Sem rede, o pedido fica em vx-base/fila e é enviado quando a conexão volta;
+  // um item só sai de "pendente" ao ser reivindicado numa transação, e o 2xx o
+  // marca "enviado" (nunca é reenviado).
+  const RESOLUTIVIDADES = [['resolvido', 'Resolvido'], ['parcialmente_resolvido', 'Parcialmente resolvido'], ['paliativa', 'Solução paliativa']];
+  const filaMemoria = new Map();
+  let filaCarregada = null;
+  let enviandoFila = false;
+
+  function carregarFila() {
+    filaCarregada ||= (async () => {
+      const itens = await operar(await bancoBase(), 'fila', 'readonly', (store) => store.getAll());
+      for (const item of itens) if (!filaMemoria.has(item.id)) filaMemoria.set(item.id, item);
+      mudouBase();
+    })().catch((erro) => {
+      filaCarregada = null;
+      console.warn('[vortex-us] fila de resoluções:', erro);
+    });
+    return filaCarregada;
+  }
+
+  async function gravarItemFila(item) {
+    filaMemoria.set(item.id, item);
+    mudouBase();
+    await operar(await bancoBase(), 'fila', 'readwrite', (store) => store.put(item));
+  }
+
+  function corpoResolucao(apontamento, campos, usuario) {
+    const titulo = campos.titulo.trim();
+    return {
+      ...(titulo ? { titulo } : {}),
+      unidade: apontamento.unidade,
+      relato: campos.relato.trim(),
+      resolutividade: campos.resolutividade,
+      ocorridoEm: new Date().toISOString(),
+      registradoPorId: usuario?.id ?? null,
+      registradoPorNome: usuario?.nome ?? null,
+      clienteId: usuario?.clienteId ?? apontamento.clienteId ?? null,
+      apontamentosVinculadosIds: [apontamento.id],
+      sistemaId: null,
+      modulo: null,
+    };
+  }
+
+  async function postarResolucao(item) {
+    const resposta = await window.fetch(item.url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(item.corpo),
+    });
+    let dados = null;
+    try { dados = await resposta.json(); } catch { /* corpo vazio */ }
+    return { resposta, dados };
+  }
+
+  function mensagemErro(resposta, dados) {
+    const texto = typeof dados === 'string' ? dados : dados?.error || dados?.message || dados?.erro;
+    return (typeof texto === 'string' && texto) || 'O servidor recusou (HTTP ' + resposta.status + ').';
+  }
+
+  function registrarEnvio(item, dados) {
+    const enviado = { ...item, estado: 'enviado', enviadoEm: Date.now(), resposta: semDataUrls(dados) };
+    void gravarItemFila(enviado).catch(erroCopia);
+    // Atualiza a base e as telas do app que mostram resoluções.
+    atualizarBaseDoPainel(usuarioAtual(), item.escopo, ['/api/resolucoes']);
+    const cliente = clienteQuery();
+    try { void Promise.resolve(cliente?.invalidateQueries({ queryKey: ['/api/resolucoes'] })).catch(() => {}); } catch { /* sem app */ }
+    return enviado;
+  }
+
+  // Registrar no painel: online envia já; sem rede guarda na fila.
+  async function registrarResolucao(apontamento, campos) {
+    const usuario = usuarioAtual();
+    const ativo = lerAtivo();
+    const item = {
+      id: 'vxres_' + (crypto.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2)),
+      userId: String(usuario?.id ?? ''),
+      escopo: escopoApi(),
+      apontamentoId: String(apontamento.id),
+      unidade: apontamento.unidade,
+      url: '/api/resolucoes' + (ativo ? '?clienteId=' + encodeURIComponent(ativo) : ''),
+      corpo: corpoResolucao(apontamento, campos, usuario),
+      criadoEm: Date.now(),
+      estado: 'pendente',
+    };
+    // Um envio recusado antes deste apontamento sai da lista.
+    for (const velho of filaMemoria.values()) {
+      if (velho.apontamentoId === item.apontamentoId && velho.estado === 'rejeitado') {
+        filaMemoria.delete(velho.id);
+        void bancoBase().then((db) => operar(db, 'fila', 'readwrite', (store) => store.delete(velho.id))).catch(erroCopia);
+      }
+    }
+    if (navigator.onLine !== false) {
+      let envio;
+      try {
+        envio = await postarResolucao(item);
+      } catch { /* sem rede: vai para a fila */ }
+      if (envio) {
+        if (envio.resposta.ok) return { ok: true, item: registrarEnvio(item, envio.dados) };
+        return { ok: false, erro: mensagemErro(envio.resposta, envio.dados) };
+      }
+    }
+    await gravarItemFila(item);
+    return { ok: true, pendente: true, item };
+  }
+
+  async function reivindicar(id) {
+    let item = null;
+    await operar(await bancoBase(), 'fila', 'readwrite', (store) => {
+      const req = store.get(id);
+      req.onsuccess = () => {
+        const atual = req.result;
+        const preso = atual?.estado === 'enviando' && Date.now() - (atual.tentativaEm || 0) > 120000;
+        if (atual?.estado !== 'pendente' && !preso) return;
+        item = { ...atual, estado: 'enviando', tentativaEm: Date.now() };
+        store.put(item);
+      };
+    });
+    if (item) filaMemoria.set(item.id, item);
+    return item;
+  }
+
+  async function enviarFila() {
+    if (enviandoFila || navigator.onLine === false || !redeOriginal) return;
+    const usuario = usuarioAtual();
+    if (!usuario) return;
+    enviandoFila = true;
+    try {
+      await carregarFila();
+      const db = await bancoBase();
+      const itens = await operar(db, 'fila', 'readonly', (store) => store.getAll());
+      for (const candidato of itens) {
+        if (candidato.userId !== String(usuario.id)) continue;
+        const item = await reivindicar(candidato.id);
+        if (!item) continue;
+        let envio;
+        try {
+          envio = await postarResolucao(item);
+        } catch {
+          await gravarItemFila({ ...item, estado: 'pendente' });
+          break;
+        }
+        if (envio.resposta.ok) registrarEnvio(item, envio.dados);
+        else if (envio.resposta.status < 500) await gravarItemFila({ ...item, estado: 'rejeitado', erro: mensagemErro(envio.resposta, envio.dados) });
+        else await gravarItemFila({ ...item, estado: 'pendente' });
+      }
+    } catch (erro) {
+      console.warn('[vortex-us] enviar resoluções:', erro);
+    } finally {
+      enviandoFila = false;
+    }
   }
 
   // A câmera do app abre com getUserMedia({video:{facingMode}}) sem resolução: o navegador
@@ -1167,6 +1635,417 @@
     posicionarPilulas();
   }
 
+  // ── Histórico desta unidade (Nova Visita) ─────────────────────────────────
+  // Etapa 2: card logo abaixo do select-unidade. Etapas seguintes: faixa no topo
+  // do formulário que expande o mesmo resumo no lugar. Dados só da base local;
+  // nada abre detalhes, exceto "Resolver" no apontamento aberto.
+  const ORDEM_CRITICIDADE = { critica: 0, alta: 1, media: 2, baixa: 3 };
+  const VERMELHO = 'bg-red-100 text-red-700 dark:bg-red-900/60 dark:text-red-300';
+  const SELOS = {
+    critica: ['Crítica', VERMELHO],
+    alta: ['Alta', VERMELHO],
+    media: ['Média', 'bg-amber-100 text-amber-700 dark:bg-amber-900/60 dark:text-amber-300'],
+    baixa: ['Baixa', 'bg-muted text-muted-foreground'],
+  };
+  const ROTULO_RESOLUTIVIDADE = { resolvido: 'Resolvido', parcialmente_resolvido: 'Parcialmente resolvido', paliativa: 'Paliativa' };
+  const FILTRO_HISTORICO = 'vxFiltroHistorico_v1';
+  const classeSecao = 'text-xs font-semibold uppercase tracking-wider text-muted-foreground';
+  const classeLink = 'text-xs font-medium text-primary hover:underline';
+  const classePequeno = 'inline-flex items-center justify-center h-8 px-3 rounded-md border bg-background text-xs font-medium hover:bg-accent';
+  const classeCampo = 'flex w-full rounded-md border border-input bg-background px-3 text-base md:text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+  const estadoUnidadeInicial = (unidade) => ({ unidade, mostrarResolvidos: false, resolucoesAbertas: false, faixaAberta: false, form: null });
+  let painelUnidade = null;
+  let uiUnidade = estadoUnidadeInicial('');
+  let versaoUi = 0;
+  let resumoCache = { chave: '', info: null };
+
+  const listaDe = (dados) => Array.isArray(dados) ? dados : Array.isArray(dados?.items) ? dados.items : [];
+  const quandoDe = (item) => Date.parse(item?.ocorridoEm || item?.criadoEm) || 0;
+
+  function quandoVisita(data, hora, reserva) {
+    const br = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(data || '');
+    const iso = br ? `${br[3]}-${br[2]}-${br[1]}` : /^\d{4}-\d{2}-\d{2}/.test(data || '') ? data.slice(0, 10) : null;
+    const horario = /^\d{2}:\d{2}/.test(hora || '') ? hora.slice(0, 5) : '12:00';
+    const t = iso ? Date.parse(iso + 'T' + horario + ':00') : NaN;
+    return Number.isNaN(t) ? Date.parse(reserva) || 0 : t;
+  }
+
+  function resumoDaUnidade(usuario, escopo, unidade) {
+    const chave = [usuario.id, escopo, normalizar(unidade), versaoBase].join('|');
+    if (resumoCache.chave === chave) return resumoCache.info;
+    const prefixo = usuario.id + '|' + escopo + '|';
+    const agora = Date.now();
+    const entradas = [...baseMemoria.values()].filter((r) => r.chave.startsWith(prefixo) && agora - r.em <= VALIDADE_BASE);
+    const nome = normalizar(unidade);
+    const daUnidade = (x) => normalizar(x?.unidade) === nome;
+    const apontamentosBase = entradas.find((r) => r.rota === '/api/apontamentos');
+    const resolucoesBase = entradas.find((r) => r.rota === '/api/resolucoes');
+    const resolucoes = new Map();
+    for (const r of entradas) {
+      // Páginas filtradas só completam a lista completa se forem mais novas que ela.
+      if (!r.rota.startsWith('/api/resolucoes') || (resolucoesBase && r !== resolucoesBase && r.em <= resolucoesBase.em)) continue;
+      for (const x of listaDe(r.dados)) if (x?.id != null) resolucoes.set(String(x.id), x);
+    }
+    const fila = [...filaMemoria.values()].filter((f) => f.userId === String(usuario.id) && f.escopo === escopo);
+    for (const f of fila) {
+      if (f.estado === 'enviado' && f.resposta?.id != null && !resolucoes.has(String(f.resposta.id))) resolucoes.set(String(f.resposta.id), f.resposta);
+    }
+    const vinculados = new Set([...resolucoes.values()].flatMap((r) => r.apontamentosVinculadosIds || []).map(String));
+    const resolvido = (a) => vinculados.has(String(a.id)) || a.tratativaStatus === 'resolvido';
+    const apontamentos = listaDe(apontamentosBase?.dados).filter(daUnidade);
+    const abertos = apontamentos.filter((a) => !resolvido(a)).sort((a, b) =>
+      (ORDEM_CRITICIDADE[a.criticidade] ?? 4) - (ORDEM_CRITICIDADE[b.criticidade] ?? 4) || quandoDe(b) - quandoDe(a));
+    const resolvidos = apontamentos.filter(resolvido).sort((a, b) => quandoDe(b) - quandoDe(a));
+    const visitas = new Map();
+    const fontesVisitas = [];
+    for (const r of entradas) {
+      if (r.rota === '/api/visitas' || r.rota === '/api/visitas?incluirExcluidas=1') {
+        fontesVisitas.push(r);
+        for (const v of listaDe(r.dados)) {
+          if (v?.id == null || v.deletedAt || !daUnidade(v)) continue;
+          visitas.set(String(v.id), { quando: quandoVisita(v.data, v.horaInicio, v.createdAt), tipo: v.tipoVisita, motivo: v.motivoVisita, tecnico: v.tecnico });
+        }
+      }
+    }
+    for (const r of entradas) {
+      if (!r.rota.startsWith('/api/historico-visitas')) continue;
+      for (const it of listaDe(r.dados)) {
+        const id = it?.visitaId || it?.visita?.id;
+        if (!id || !it.visita || it.visita.deletedAt || !daUnidade(it) || visitas.has(String(id))) continue;
+        visitas.set(String(id), { quando: quandoVisita(it.data, it.hora, it.createdAt), tipo: it.tipoVisita, motivo: it.motivoVisita, tecnico: it.tecnico });
+      }
+    }
+    const usadas = [apontamentosBase, resolucoesBase, fontesVisitas[0]].filter(Boolean);
+    const info = {
+      temDados: usadas.length > 0,
+      em: usadas.length ? Math.min(...usadas.map((r) => r.em)) : 0,
+      abertos,
+      resolvidos,
+      visitas: [...visitas.values()].sort((a, b) => b.quando - a.quando).slice(0, 3),
+      resolucoes: [...resolucoes.values()].filter(daUnidade).sort((a, b) => quandoDe(b) - quandoDe(a)),
+      fila: new Map(fila.filter((f) => f.estado !== 'enviado').map((f) => [f.apontamentoId, f])),
+    };
+    resumoCache = { chave, info };
+    return info;
+  }
+
+  function textoAtualizado(em) {
+    if (!em) return '';
+    const data = new Date(em);
+    const hoje = new Date().toDateString() === data.toDateString();
+    return 'atualizado ' + (hoje ? '' : dataCurta.format(data) + ' ') + horaDe(data);
+  }
+
+  const unidadeCurta = (unidade) => String(unidade || '').split(' - ')[0].trim() || unidade;
+
+  function redesenharUnidade() {
+    versaoUi++;
+    atualizarHistoricoUnidade(true);
+  }
+
+  function abrirHistoricoDaUnidade(unidade) {
+    try { setItem.call(ss, FILTRO_HISTORICO, JSON.stringify({ unidade, em: Date.now() })); } catch { /* sem filtro */ }
+    // Navegação do react-router (BrowserRouter): pushState + popstate.
+    const estado = { usr: null, key: Math.random().toString(36).slice(2, 10), idx: (history.state?.idx ?? 0) + 1 };
+    history.pushState(estado, '', '/historico');
+    window.dispatchEvent(new PopStateEvent('popstate', { state: estado }));
+  }
+
+  // O Histórico não aceita unidade na URL: a busca ("local de atendimento ou técnico") recebe o nome.
+  function aplicarFiltroHistorico() {
+    if (location.pathname !== '/historico') return;
+    const pedido = lerJson(ss, FILTRO_HISTORICO);
+    if (!pedido) return;
+    if (!(Date.now() - pedido.em < 20000)) { removeItem.call(ss, FILTRO_HISTORICO); return; }
+    const campo = document.querySelector('input[data-testid="input-busca"]');
+    if (!campo) return;
+    removeItem.call(ss, FILTRO_HISTORICO);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(campo, pedido.unidade);
+    campo.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function montarIndicadorHistorico() {
+    let el = document.querySelector('[data-vx="historico-copia"]');
+    const titulo = location.pathname === '/historico' && copiaHistorico ? document.querySelector(seletorMain + ' h1') : null;
+    if (!titulo?.parentElement) {
+      el?.remove();
+      return;
+    }
+    if (el?.parentElement !== titulo.parentElement) {
+      el?.remove();
+      el = elemento('p', 'mt-1 text-xs text-muted-foreground');
+      el.dataset.vx = 'historico-copia';
+      el.setAttribute('role', 'status');
+      titulo.parentElement.append(el);
+    }
+    const { estado, em } = copiaHistorico;
+    const quando = new Date(em);
+    atualizarTexto(el, estado === 'atualizando' ? 'atualizando…'
+      : estado === 'atualizado' ? 'atualizado às ' + horaDe(quando)
+      : 'cópia de ' + dataCurta.format(quando) + ' ' + horaDe(quando));
+  }
+
+  function cabecalhoSecao(texto, contador, cor) {
+    const linha = elemento('div', 'flex items-center gap-2');
+    linha.append(elemento('h4', classeSecao, texto));
+    if (contador != null) {
+      linha.append(elemento('span', 'inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-semibold ' + cor, String(contador)));
+    }
+    return linha;
+  }
+
+  function formularioResolver(apontamento) {
+    const form = uiUnidade.form;
+    const caixa = elemento('div', 'space-y-2 rounded-md border bg-card p-3');
+    caixa.dataset.vx = 'form-resolver';
+    const id = 'vx-res-' + String(apontamento.id).replace(/[^\w-]/g, '');
+    const rotulo = (texto, alvo) => {
+      const l = elemento('label', 'block text-xs font-medium text-foreground', texto);
+      l.htmlFor = alvo;
+      return l;
+    };
+    const tipo = elemento('select', classeCampo + ' h-10');
+    tipo.id = id + '-tipo';
+    for (const [valor, texto] of RESOLUTIVIDADES) {
+      const opcao = elemento('option', '', texto);
+      opcao.value = valor;
+      tipo.append(opcao);
+    }
+    tipo.value = form.resolutividade;
+    tipo.addEventListener('change', () => { form.resolutividade = tipo.value; });
+    const titulo = elemento('input', classeCampo + ' h-10');
+    titulo.id = id + '-titulo';
+    titulo.value = form.titulo;
+    titulo.addEventListener('input', () => { form.titulo = titulo.value; });
+    const relato = elemento('textarea', classeCampo + ' min-h-20 py-2');
+    relato.id = id + '-relato';
+    relato.value = form.relato;
+    relato.addEventListener('input', () => { form.relato = relato.value; });
+    const erro = elemento('p', 'text-xs text-destructive', form.erro || '');
+    erro.setAttribute('role', 'alert');
+    erro.hidden = !form.erro;
+    const acoes = elemento('div', 'flex justify-end gap-2');
+    const cancelar = botao('Cancelar', classePequeno, () => { uiUnidade.form = null; redesenharUnidade(); });
+    const registrar = botao(form.enviando ? 'Registrando…' : 'Registrar',
+      'inline-flex items-center justify-center h-8 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 disabled:opacity-50', async () => {
+        if (form.enviando) return;
+        if (!form.relato.trim()) {
+          form.erro = 'Descreva a solução.';
+          redesenharUnidade();
+          return;
+        }
+        form.erro = '';
+        form.enviando = true;
+        redesenharUnidade();
+        let resultado;
+        try {
+          resultado = await registrarResolucao(apontamento, form);
+        } catch (falha) {
+          console.warn('[vortex-us] registrar resolução:', falha);
+          resultado = { ok: false, erro: 'Não foi possível registrar.' };
+        }
+        form.enviando = false;
+        if (resultado.ok) {
+          if (uiUnidade.form === form) uiUnidade.form = null;
+        } else form.erro = resultado.erro;
+        redesenharUnidade();
+      });
+    registrar.disabled = Boolean(form.enviando);
+    cancelar.disabled = Boolean(form.enviando);
+    acoes.append(cancelar, registrar);
+    caixa.append(rotulo('Resolutividade', tipo.id), tipo, rotulo('Título (opcional)', titulo.id), titulo,
+      rotulo('Descrição da solução', relato.id), relato, erro, acoes);
+    return caixa;
+  }
+
+  function itemApontamento(apontamento, info, aberto) {
+    const li = elemento('li', 'rounded-md border bg-background p-2.5 space-y-2');
+    const linha = elemento('div', 'flex items-start gap-2');
+    const [rotulo, cor] = SELOS[apontamento.criticidade] || ['—', 'bg-muted text-muted-foreground'];
+    linha.append(
+      elemento('span', 'shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ' + cor, rotulo),
+      elemento('p', 'min-w-0 flex-1 text-sm leading-snug line-clamp-2 break-words', apontamento.titulo || apontamento.relato || 'Sem descrição'),
+      elemento('span', 'shrink-0 text-xs text-muted-foreground tabular-nums', rotuloData(apontamento.ocorridoEm || apontamento.criadoEm, dataCurta)),
+    );
+    li.append(linha);
+    const fila = info.fila.get(String(apontamento.id));
+    const acoes = elemento('div', 'flex flex-wrap items-center justify-end gap-2');
+    if (!aberto) acoes.append(elemento('span', 'text-xs text-muted-foreground', 'resolvido'));
+    else if (fila?.estado === 'pendente' || fila?.estado === 'enviando') {
+      acoes.append(elemento('span', 'text-xs font-medium text-amber-700 dark:text-amber-400', 'pendente de envio'));
+    } else {
+      if (fila?.estado === 'rejeitado') acoes.append(elemento('span', 'min-w-0 flex-1 text-xs text-destructive', 'Envio recusado: ' + fila.erro));
+      if (uiUnidade.form?.apId !== String(apontamento.id)) {
+        acoes.append(botao('Resolver', classePequeno, () => {
+          uiUnidade.form = { apId: String(apontamento.id), resolutividade: 'resolvido', titulo: '', relato: '', erro: '', enviando: false };
+          redesenharUnidade();
+          painelUnidade?.querySelector('[data-vx="form-resolver"] textarea')?.focus();
+        }));
+      }
+    }
+    if (acoes.childElementCount) li.append(acoes);
+    if (aberto && uiUnidade.form?.apId === String(apontamento.id)) li.append(formularioResolver(apontamento));
+    return li;
+  }
+
+  function secoesDaUnidade(info) {
+    const secoes = [];
+    const vazio = (texto) => elemento('p', 'text-sm text-muted-foreground', texto);
+
+    const abertos = elemento('div', 'px-4 py-3 space-y-2');
+    abertos.dataset.vx = 'abertos';
+    abertos.append(cabecalhoSecao('Apontamentos abertos', info.abertos.length,
+      info.abertos.length ? 'bg-destructive text-destructive-foreground' : 'bg-muted text-muted-foreground'));
+    const lista = elemento('ul', 'space-y-2');
+    for (const a of info.abertos) lista.append(itemApontamento(a, info, true));
+    if (uiUnidade.mostrarResolvidos) for (const a of info.resolvidos) lista.append(itemApontamento(a, info, false));
+    abertos.append(lista.childElementCount ? lista : vazio('Nenhum apontamento aberto.'));
+    if (info.resolvidos.length) {
+      abertos.append(botao((uiUnidade.mostrarResolvidos ? 'ocultar resolvidos (' : 'mostrar resolvidos (') + info.resolvidos.length + ')', classeLink, () => {
+        uiUnidade.mostrarResolvidos = !uiUnidade.mostrarResolvidos;
+        redesenharUnidade();
+      }));
+    }
+    secoes.push(abertos);
+
+    const visitas = elemento('div', 'px-4 py-3 space-y-2');
+    visitas.dataset.vx = 'visitas';
+    visitas.append(cabecalhoSecao('Últimas visitas'));
+    if (info.visitas.length) {
+      const ul = elemento('ul', 'space-y-1');
+      for (const v of info.visitas) {
+        const li = elemento('li', 'text-sm leading-snug break-words');
+        li.append(elemento('span', 'font-medium tabular-nums', v.quando ? dataCurta.format(new Date(v.quando)) : '—'),
+          elemento('span', 'text-muted-foreground', [''].concat([v.tipo, v.motivo, v.tecnico].filter(Boolean)).join(' · ')));
+        ul.append(li);
+      }
+      visitas.append(ul);
+    } else visitas.append(vazio('Nenhuma visita registrada.'));
+    const unidade = uiUnidade.unidade;
+    visitas.append(botao('Ver todo o histórico', classePequeno, () => abrirHistoricoDaUnidade(unidade)));
+    secoes.push(visitas);
+
+    const resolucoes = elemento('div', 'px-4 py-3 space-y-2');
+    resolucoes.dataset.vx = 'resolucoes';
+    const alternar = botao('', 'flex w-full items-center gap-2 text-left', () => {
+      uiUnidade.resolucoesAbertas = !uiUnidade.resolucoesAbertas;
+      redesenharUnidade();
+    });
+    alternar.setAttribute('aria-expanded', String(uiUnidade.resolucoesAbertas));
+    alternar.append(cabecalhoSecao('Resoluções', info.resolucoes.length, 'bg-muted text-muted-foreground'),
+      elemento('span', 'ml-auto text-xs text-muted-foreground', uiUnidade.resolucoesAbertas ? '▴' : '▾'));
+    resolucoes.append(alternar);
+    if (uiUnidade.resolucoesAbertas) {
+      if (info.resolucoes.length) {
+        const ul = elemento('ul', 'space-y-1');
+        for (const r of info.resolucoes) {
+          const li = elemento('li', 'text-sm leading-snug break-words');
+          li.append(elemento('span', 'font-medium tabular-nums', rotuloData(r.ocorridoEm || r.criadoEm, dataCurta) || '—'),
+            elemento('span', 'text-muted-foreground', ' · ' + [ROTULO_RESOLUTIVIDADE[r.resolutividade] || r.resolutividade, r.titulo || r.relato].filter(Boolean).join(' · ')));
+          ul.append(li);
+        }
+        resolucoes.append(ul);
+      } else resolucoes.append(vazio('Nenhuma resolução.'));
+    }
+    secoes.push(resolucoes);
+    return secoes;
+  }
+
+  function corpoDaUnidade(info, buscando) {
+    if (info.temDados) {
+      const corpo = elemento('div', 'divide-y');
+      corpo.append(...secoesDaUnidade(info));
+      return corpo;
+    }
+    return elemento('p', 'px-4 py-3 text-sm text-muted-foreground', buscando ? 'Carregando…' : 'Sem dados desta unidade neste aparelho ainda.');
+  }
+
+  function alvoHistoricoUnidade() {
+    if (!naVisita()) return null;
+    const gatilho = document.querySelector('button[data-testid="select-unidade"]');
+    if (gatilho) {
+      const vazio = gatilho.hasAttribute('data-placeholder');
+      // Offline com a lista vazia, o Select fica em branco mesmo com valor: usa o rascunho.
+      const valor = gatilho.querySelector(':scope > span:not([aria-hidden="true"])') || gatilho;
+      const unidade = vazio ? '' : valor.textContent.trim() || lerRascunho()?.unidade || '';
+      return { modo: 'painel', ancora: gatilho.closest('.space-y-3') || gatilho.parentElement, unidade };
+    }
+    const etapas = document.querySelector('[data-testid="swipe-container"]');
+    if (!etapas || etapas.querySelector('[data-testid="select-formulario"]')) return null;
+    const titulo = etapas.querySelector('h2');
+    const unidade = lerRascunho()?.unidade;
+    if (!titulo?.parentElement || !unidade) return null;
+    return { modo: 'faixa', ancora: titulo.parentElement, unidade };
+  }
+
+  function atualizarHistoricoUnidade(forcar = false) {
+    const alvo = alvoHistoricoUnidade();
+    const usuario = usuarioAtual();
+    if (!alvo?.unidade || !alvo.ancora || !usuario) {
+      painelUnidade?.remove();
+      painelUnidade = null;
+      return;
+    }
+    const escopo = escopoApi();
+    void carregarEscopo(usuario.id, escopo);
+    void carregarFila();
+    if (normalizar(alvo.unidade) !== normalizar(uiUnidade.unidade)) {
+      uiUnidade = estadoUnidadeInicial(alvo.unidade);
+      atualizarBaseDoPainel(usuario, escopo);
+    }
+    const tipo = alvo.modo === 'painel' ? 'historico-unidade' : 'faixa-unidade';
+    if (!painelUnidade?.isConnected || painelUnidade.dataset.vx !== tipo || painelUnidade.previousElementSibling !== alvo.ancora) {
+      painelUnidade?.remove();
+      painelUnidade = elemento(alvo.modo === 'painel' ? 'section' : 'div',
+        'rounded-lg border bg-card text-card-foreground shadow-sm' + (alvo.modo === 'faixa' ? ' mb-6' : ''));
+      painelUnidade.dataset.vx = tipo;
+      // O app ignora gestos de troca de etapa em [data-no-swipe].
+      painelUnidade.setAttribute('data-no-swipe', '');
+      alvo.ancora.after(painelUnidade);
+      forcar = true;
+    }
+    const info = resumoDaUnidade(usuario, escopo, alvo.unidade);
+    const buscando = navigator.onLine && ['/api/apontamentos', '/api/resolucoes', '/api/visitas']
+      .some((rota) => emVoo.has(chaveBase(usuario.id, { escopo, rota })));
+    const assinatura = [tipo, uiUnidade.unidade, versaoBase, versaoUi, navigator.onLine, buscando].join('|');
+    if (!forcar && painelUnidade.dataset.vxAssinatura === assinatura) return;
+    // Não apaga o que está sendo digitado no "Resolver".
+    if (!forcar && uiUnidade.form && painelUnidade.contains(document.activeElement)) return;
+    painelUnidade.dataset.vxAssinatura = assinatura;
+    const atualizado = elemento('span', 'shrink-0 text-xs text-muted-foreground', textoAtualizado(info.em));
+    atualizado.dataset.vx = 'atualizado';
+    if (alvo.modo === 'painel') {
+      const topo = elemento('div', 'flex items-center justify-between gap-2 border-b px-4 py-3');
+      topo.append(elemento('h3', 'text-sm font-semibold', 'Histórico desta unidade'), atualizado);
+      painelUnidade.replaceChildren(topo, corpoDaUnidade(info, buscando));
+      return;
+    }
+    const n = info.abertos.length;
+    const faixa = botao('', 'flex w-full items-center gap-2 px-3 py-2 text-left text-sm', () => {
+      uiUnidade.faixaAberta = !uiUnidade.faixaAberta;
+      redesenharUnidade();
+    });
+    faixa.dataset.vx = 'faixa';
+    faixa.setAttribute('aria-expanded', String(uiUnidade.faixaAberta));
+    const nome = elemento('span', 'min-w-0 truncate font-medium', '🏥 ' + unidadeCurta(uiUnidade.unidade));
+    nome.title = uiUnidade.unidade;
+    faixa.append(nome);
+    if (info.temDados) {
+      faixa.append(elemento('span', 'shrink-0 ' + (n ? 'font-semibold text-destructive' : 'text-muted-foreground'),
+        '· ' + n + (n === 1 ? ' aberto' : ' abertos')));
+    }
+    faixa.append(elemento('span', 'ml-auto shrink-0 text-xs text-muted-foreground', uiUnidade.faixaAberta ? '▴' : '▾'));
+    const partes = [faixa];
+    if (uiUnidade.faixaAberta) {
+      const topo = elemento('div', 'flex items-center justify-between gap-2 border-t px-4 py-2');
+      topo.append(elemento('span', 'text-xs font-semibold', 'Histórico desta unidade'), atualizado);
+      const corpo = corpoDaUnidade(info, buscando);
+      corpo.classList.add('border-t');
+      partes.push(topo, corpo);
+    }
+    painelUnidade.replaceChildren(...partes);
+  }
+
   // ── Galeria: "Ver fotos (N)" e confirmação antes de excluir ───────────────
   // Bloco de fotos do app (QN no bundle de 15/12): div.space-y-2 > p (título) +
   // div.flex-wrap com as miniaturas .h-14.w-14 (img/video + X button.bg-destructive).
@@ -1592,6 +2471,9 @@
     prepararListaUnidades();
     montarGalerias();
     montarAssinaturaHorizontal();
+    atualizarHistoricoUnidade();
+    aplicarFiltroHistorico();
+    montarIndicadorHistorico();
     atualizarTexto(popover?.querySelector('[data-vx="rascunho"]'), textoRascunho());
     const ajuste = popover?.querySelector('[data-vx="ajuste-nuvem"]');
     if (ajuste) ajuste.hidden = !d;
@@ -1646,11 +2528,26 @@
     usarSessaoOffline = false;
     consultandoUsuario = false;
     agendarInterface();
+    conexaoVoltou();
   });
   window.addEventListener('offline', agendarInterface);
-  window.addEventListener('focus', mudouLista);
+  window.addEventListener('focus', () => {
+    mudouLista();
+    conexaoVoltou();
+  });
+  // Resoluções guardadas sem rede e cópias do painel: tenta de novo ao voltar.
+  function conexaoVoltou() {
+    void enviarFila();
+    const usuario = usuarioAtual();
+    if (painelUnidade?.isConnected && usuario) atualizarBaseDoPainel(usuario, escopoApi());
+  }
+  void limparBase().catch((erro) => console.warn('[vortex-us] limpar base:', erro));
+  void esperarUsuario().then(() => enviarFila());
   // Renova os apontamentos também enquanto a ficha fica aberta.
-  setInterval(() => { if (naVisita() && !document.hidden) agendarInterface(); }, 60000);
+  setInterval(() => {
+    if (naVisita() && !document.hidden) agendarInterface();
+    if ([...filaMemoria.values()].some((f) => f.estado === 'pendente')) void enviarFila();
+  }, 60000);
   void migrar().catch(erroCopia);
   agendarInterface();
 
