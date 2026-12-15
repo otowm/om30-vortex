@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.8.0
+// @version      1.8.1
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.8.0';
+  const VERSAO = '1.8.1';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -405,15 +405,17 @@
     const alvoBase = metodo === 'GET' ? rotaDaBase(url) : null;
     if (alvoBase) {
       // Só consultas do React Query (com signal) recebem a cópia; impressão,
-      // GLPI e buscas próprias vão sempre à rede.
+      // GLPI e buscas próprias vão sempre à rede. Exceção: a lista com
+      // excluídas, que só Minhas Visitas pede (sem signal), na própria tela.
       const sinal = opcoes?.signal ?? entrada?.signal;
-      if (sinal && !opcoes?.vxPropria && alvoBase.swr) {
+      const minhas = alvoBase.todas && !opcoes?.vxPropria && naMinhasVisitas();
+      if (((sinal && alvoBase.swr) || minhas) && !opcoes?.vxPropria) {
         try {
           const copia = await servirCopia(url, alvoBase);
           if (copia) return copia;
         } catch (erro) { console.warn('[vortex-us] base local:', erro); }
       }
-      return buscarECapturar(this, arguments, url, alvoBase, Boolean(sinal));
+      return buscarECapturar(this, arguments, url, alvoBase, Boolean(sinal) || minhas);
     }
     const envio = metodo === 'POST' && url.pathname === '/api/visitas';
     // Ht passa JSON em init.body. O clone também cobre um Request com corpo.
@@ -496,6 +498,8 @@
   const ROTAS_BASE = new Set(['/api/visitas', '/api/historico-visitas', '/api/apontamentos', '/api/resolucoes']);
   const DATA_URL = /^data:[a-z]+\/[-+.\w]+[;,]/i;
   const MAX_HISTORICO = 30;
+  const ROTA_TODAS = '/api/visitas?incluirExcluidas=1';
+  const naMinhasVisitas = () => /^\/minhas-visitas\/?$/.test(location.pathname);
   const bancoBase = abrirBanco('vx-base', (db) => {
     db.createObjectStore('respostas', { keyPath: 'chave' }).createIndex('porEm', 'em');
     db.createObjectStore('fila', { keyPath: 'id' });
@@ -521,7 +525,10 @@
     const consulta = params.toString();
     const rota = url.pathname + (consulta ? '?' + consulta : '');
     const swr = (url.pathname === '/api/historico-visitas' && !params.has('imprimir')) || rota === '/api/visitas';
-    return { escopo: cliente || '__all__', rota, swr };
+    // Minhas Visitas (c5e) busca a lista com excluídas sem signal: chave própria.
+    const todas = rota === ROTA_TODAS;
+    const tela = url.pathname === '/api/historico-visitas' ? '/historico' : todas ? '/minhas-visitas' : null;
+    return { escopo: cliente || '__all__', rota, swr, todas, tela };
   }
 
   const chaveBase = (userId, alvo) => userId + '|' + alvo.escopo + '|' + alvo.rota;
@@ -630,7 +637,7 @@
     if (chaveAntes) emVoo.set(chaveAntes, pronto);
     try {
       const resposta = await redeOriginal.apply(contexto, args);
-      if (doApp && alvo.rota.startsWith('/api/historico-visitas')) {
+      if (doApp && alvo.tela && (alvo.tela === '/historico' || copiaHistorico?.tela === alvo.tela)) {
         copiaHistorico = null;
         agendarInterface();
       }
@@ -683,6 +690,8 @@
         predicate: (q) => {
           const [k0, k1] = q.queryKey || [];
           if (historico) return k0 === '/api/historico-visitas';
+          // Minhas Visitas: ["/api/visitas","all",{clienteScope}].
+          if (alvo.todas) return k0 === '/api/visitas' && k1 === 'all';
           return k0 === '/api/visitas' && (k1 === undefined || (typeof k1 === 'object' && k1 !== null));
         },
       })).catch(() => {});
@@ -698,7 +707,7 @@
 
   function marcarHistorico(chave, estado, em) {
     if (copiaHistorico?.chave !== chave) return;
-    copiaHistorico = { chave, estado, em: em ?? copiaHistorico.em };
+    copiaHistorico = { ...copiaHistorico, estado, em: em ?? copiaHistorico.em };
     agendarInterface();
   }
 
@@ -708,9 +717,13 @@
     const chave = chaveBase(usuario.id, alvo);
     const registro = await lerBase(chave);
     if (!registro || Date.now() - registro.em > VALIDADE_BASE || registro.em < mutadoEm) return null;
+    // Ao abrir uma visita, o detalhe (zte) só busca /api/visitas/<id> com fotos
+    // e assinaturas quando o item é "resumo"; item completo na cópia (sem data
+    // URLs) apareceria sem fotos, então nesse caso vai à rede.
+    if (alvo.todas && !(Array.isArray(registro.dados) && registro.dados.every((v) => v?.resumo))) return null;
     const recente = Date.now() - (validadoEm.get(chave) || 0) < 60000;
-    if (alvo.rota.startsWith('/api/historico-visitas')) {
-      copiaHistorico = { chave, estado: recente ? 'atualizado' : 'atualizando', em: registro.em };
+    if (alvo.tela) {
+      copiaHistorico = { chave, tela: alvo.tela, estado: recente ? 'atualizado' : 'atualizando', em: registro.em };
       agendarInterface();
     }
     if (!recente) void revalidar(url, alvo, chave, usuario.id, registro);
@@ -1765,8 +1778,13 @@
   }
 
   function montarIndicadorHistorico() {
-    let el = document.querySelector('[data-vx="historico-copia"]');
-    const titulo = location.pathname === '/historico' && copiaHistorico ? document.querySelector(seletorMain + ' h1') : null;
+    const marca = copiaHistorico?.tela === '/minhas-visitas' ? 'minhas-visitas-copia' : 'historico-copia';
+    for (const velho of document.querySelectorAll('[data-vx="historico-copia"], [data-vx="minhas-visitas-copia"]')) {
+      if (velho.dataset.vx !== marca) velho.remove();
+    }
+    let el = document.querySelector('[data-vx="' + marca + '"]');
+    const naTela = copiaHistorico && location.pathname.replace(/\/$/, '') === copiaHistorico.tela;
+    const titulo = naTela ? document.querySelector(seletorMain + ' h1') : null;
     if (!titulo?.parentElement) {
       el?.remove();
       return;
@@ -1774,7 +1792,7 @@
     if (el?.parentElement !== titulo.parentElement) {
       el?.remove();
       el = elemento('p', 'mt-1 text-xs text-muted-foreground');
-      el.dataset.vx = 'historico-copia';
+      el.dataset.vx = marca;
       el.setAttribute('role', 'status');
       titulo.parentElement.append(el);
     }

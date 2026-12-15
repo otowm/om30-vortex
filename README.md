@@ -9,7 +9,9 @@ Instale o [Tampermonkey](https://www.tampermonkey.net/) no navegador e permita a
 
 ### [Vortex — rascunho persistente e offline](https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js)
 
-Versão **1.8.0**.
+Versão **1.8.1**.
+
+- **Minhas Visitas** também abre na hora com a cópia guardada (só a lista; ao abrir uma visita, fotos e assinaturas vêm do servidor) e mostra “atualizando…”, “atualizado às HH:mm” ou “cópia de dd/MM HH:mm”.
 
 - **Base local**: guarda no aparelho (por usuário e cliente, sem fotos nem assinaturas, por 7 dias) as listas de visitas, histórico, apontamentos e resoluções que o app já busca. O Histórico e a lista de visitas abrem na hora com a cópia e se atualizam sozinhos quando chegam os dados novos; no Histórico aparece “atualizando…”, “atualizado às HH:mm” ou, sem internet, “cópia de dd/MM HH:mm”. Os dados ficam só no aparelho.
 - **Histórico desta unidade** na Nova Visita: ao escolher a unidade (etapa 2), um quadro mostra os apontamentos abertos com a criticidade (resolvidos ocultos, com “mostrar resolvidos”), as 3 últimas visitas com **Ver todo o histórico** (abre o Histórico já buscando a unidade) e as resoluções recolhidas. Nas etapas seguintes, uma faixa “🏥 Unidade · N abertos” abre o mesmo resumo. Funciona offline com o que já foi guardado.
