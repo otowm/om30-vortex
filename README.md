@@ -31,7 +31,9 @@ Abra o sistema com internet antes de usar o modo offline, para preparar o cache.
 
 ### [Vortex — lançar visita no GLPI](https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js)
 
-Versão **1.10.0**. O menu "Configurar outro aparelho" mostra um QR code (gerado no próprio aparelho) e um link que configuram a sincronização em outro aparelho sem digitar URL e token. A caixa "GLPI pendente" e as etiquetas de Minhas Visitas abrem na hora, a partir de uma cópia enxuta da lista de visitas guardada no aparelho (atualizada em segundo plano).
+Versão **1.10.1**. O menu "Configurar outro aparelho" mostra um QR code (gerado no próprio aparelho) e um link que configuram a sincronização em outro aparelho sem digitar URL e token. A caixa "GLPI pendente" e as etiquetas de Minhas Visitas abrem na hora, a partir de uma cópia enxuta da lista de visitas guardada no aparelho (atualizada em segundo plano).
+
+Na 1.10.1, lançar uma visita sua (recente ou recém-finalizada) monta o chamado na hora, sem esperar o Vortex enviar a ficha completa.
 
 - Prepara um chamado com os dados da visita, incluindo título, descrição, data, duração, localização, categoria e atores.
 - Usa o título “Tipo - Motivo - Unidade”, sem repetir motivo e data no corpo da descrição. Motivos longos são abreviados para respeitar os 255 caracteres do título.

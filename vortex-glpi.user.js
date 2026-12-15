@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — lançar visita no GLPI
 // @namespace    otowm.vortex
-// @version      1.10.0
+// @version      1.10.1
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js
@@ -594,9 +594,13 @@
     if (!aba) { faixa('Permita abrir novas guias para lançar a visita no GLPI.'); return; }
     const entregar = (resultado) => GM_setValue(chave, { ...resultado, em: Date.now() });
     try {
-      const resposta = await fetch('/api/visitas/' + encodeURIComponent(id), { credentials: 'same-origin' });
-      if (!resposta.ok) throw new Error('HTTP ' + resposta.status);
-      const visita = await resposta.json();
+      // 1.10.1: com a ficha na cópia (lista ou finalização), monta na hora; senão busca o detalhe.
+      let visita = visitaParaLancar(id);
+      if (!visita) {
+        const resposta = await fetch('/api/visitas/' + encodeURIComponent(id), { credentials: 'same-origin' });
+        if (!resposta.ok) throw new Error('HTTP ' + resposta.status);
+        visita = await resposta.json();
+      }
       if (!visita || visita.id !== id || !texto(visita.unidade)) throw new Error('Visita sem dados sincronizados');
       if (conferir && !conferir(visita)) {
         const erro = 'Não consegui confirmar qual visita está aberta. Feche e abra a visita pela lista.';
@@ -633,12 +637,18 @@
         const metodo = String(opcoes?.method || entrada?.method || 'GET').toUpperCase();
         finalizando = metodo === 'POST' && url.pathname === '/api/visitas' && location.pathname.startsWith('/nova-visita');
         if (metodo === 'GET' && url.pathname === '/api/visitas' && !opcoes?.vxPropria) listando = url;
+        const editada = /^\/api\/visitas\/([^/]+)/.exec(url.pathname);
+        if (editada && metodo !== 'GET' && metodo !== 'HEAD') esquecerLancamento(decodeURIComponent(editada[1]));
       } catch { /* entrada incomum: só repassa */ }
       const resposta = await fetchOriginal.apply(this, arguments);
       if (listando && resposta.ok && typeof resposta.clone === 'function') aproveitarListaDoApp(listando, resposta.clone());
       if (finalizando && resposta.ok) {
         resposta.clone().json()
-          .then((visita) => { if (visita?.id && !visita._queued) cartaoFinalizada(visita); })
+          .then((visita) => {
+            if (!visita?.id || visita._queued) return;
+            guardarFinalizada(visita);
+            cartaoFinalizada(visita);
+          })
           .catch((erro) => registrar('ler visita finalizada', erro));
       }
       return resposta;
@@ -711,20 +721,94 @@
 
   // Cópia enxuta da lista no aparelho (1.9.1): a lista inteira pesa ~900 KB e demora a chegar;
   // guarda só o que o controle usa, nunca fotos nem assinaturas.
-  const CHAVE_CACHE_VISITAS = 'vxGlpiVisitasCache_v1';
+  // 1.10.1: as visitas do próprio técnico (desde vxGlpiDesde − 60 dias) levam também os campos
+  // de texto do lançamento e a marca `_lanc`, para lançar sem buscar /api/visitas/<id>.
+  const CHAVE_CACHE_VISITAS = 'vxGlpiVisitasCache_v2';
+  const CHAVES_CACHE_ANTIGAS = ['vxGlpiVisitasCache_v1'];
   const VALIDADE_VISITAS = 2 * 60 * 1000;
   const LIMITE_CACHE_VISITAS = 1500000;
+  const JANELA_LANCAMENTO = 60 * 24 * 60 * 60 * 1000;
   const CAMPOS_VISITA = ['id', 'tecnicoId', 'createdAt', 'deletedAt', '_queued', 'unidade', 'data', 'horaInicio'];
+  // Tudo o que montarLancamento lê além de CAMPOS_VISITA.
+  const CAMPOS_LANCAMENTO = ['tipoVisita', 'motivoVisita', 'observacoes', 'setores', 'sistemas', 'sistemasLabels', 'modulos',
+    'responsavelNome', 'responsavelCargo', 'tecnico', 'statusAtendimento', 'justificativaNaoAtendido', 'horaFim', 'duracaoSegundos'];
   let usuarioMemo = null;
   let estadoLista = ''; // '' | 'atualizando' | 'offline'
+  const finalizadas = new Map(); // id → visita enxuta com `_lanc`, vinda do POST de finalizar
 
-  function enxuta(lista) {
+  const ehDataUrl = (v) => typeof v === 'string' && /^\s*data:/i.test(v);
+
+  // Campos de texto do lançamento, sem fotos/assinaturas/data URLs. Os campos personalizados
+  // que montarLancamento ignora (objetos, data URLs) ficam de fora: o resultado é o mesmo.
+  // Devolve null se algum campo de texto for uma data URL (aí o lançamento busca o detalhe).
+  function camposDeLancamento(v) {
+    const o = {};
+    for (const campo of CAMPOS_LANCAMENTO) {
+      const valor = v[campo];
+      if (valor == null || valor === '') continue;
+      if (ehDataUrl(valor) || (Array.isArray(valor) && valor.some(ehDataUrl))) return null;
+      o[campo] = valor;
+    }
+    if (v.modulos && typeof v.modulos === 'object' && Object.values(v.modulos).some((l) => Array.isArray(l) && l.some(ehDataUrl))) return null;
+    const personalizados = {};
+    for (const [chave, valor] of Object.entries(v.customFields || {})) {
+      if ((typeof valor === 'string' || typeof valor === 'number') && !ehDataUrl(valor)) personalizados[chave] = valor;
+      else if (Array.isArray(valor) && valor.every((x) => typeof x === 'string')) personalizados[chave] = valor.filter((x) => !ehDataUrl(x));
+    }
+    if (Object.keys(personalizados).length) o.customFields = personalizados;
+    const meta = Array.isArray(v.customFieldsMeta) ? v.customFieldsMeta.filter((m) => m && m.id != null)
+      .map((m) => m.label != null ? { id: m.id, label: m.label } : { id: m.id }) : [];
+    if (meta.length) o.customFieldsMeta = meta;
+    o._lanc = 1;
+    return o;
+  }
+
+  function enxuta(lista, usuario) {
     if (!Array.isArray(lista)) return [];
+    const desde = usuario ? inicioDoControle() - JANELA_LANCAMENTO : Infinity;
     return lista.filter((v) => v && v.id != null).map((v) => {
       const o = {};
       for (const campo of CAMPOS_VISITA) if (v[campo] != null && v[campo] !== '') o[campo] = v[campo];
+      if (usuario && v.tecnicoId === usuario && Date.parse(v.createdAt) >= desde) Object.assign(o, camposDeLancamento(v));
       return o;
     });
+  }
+
+  // Visita pronta para o lançamento sem buscar o detalhe: a recém-finalizada ou a da cópia.
+  function visitaParaLancar(id) {
+    const ok = (v) => v && v.id === id && v._lanc && !v.deletedAt && texto(v.unidade) ? v : null;
+    if (ok(finalizadas.get(id))) return finalizadas.get(id);
+    const lista = cacheVisitas?.visitas || lerCopiaVisitas(usuarioDaSessao() || usuarioMemo)?.visitas || [];
+    return ok(lista.find((v) => v && v.id === id));
+  }
+
+  // A ficha mudou no servidor (edição/exclusão): o lançamento volta a usar o detalhe.
+  function esquecerLancamento(id) {
+    finalizadas.delete(id);
+    const tirar = (lista) => (lista || []).map((v) => v && v.id === id && v._lanc
+      ? Object.fromEntries(CAMPOS_VISITA.filter((c) => c in v).map((c) => [c, v[c]])) : v);
+    if (cacheVisitas) cacheVisitas = { ...cacheVisitas, visitas: tirar(cacheVisitas.visitas) };
+    try {
+      const copia = JSON.parse(localStorage.getItem(CHAVE_CACHE_VISITAS) || 'null');
+      if (copia && Array.isArray(copia.visitas)) localStorage.setItem(CHAVE_CACHE_VISITAS, JSON.stringify({ ...copia, visitas: tirar(copia.visitas) }));
+    } catch { /* sem cópia */ }
+  }
+
+  // Resposta do POST de finalizar: guarda para o cartão e mescla na cópia, se houver.
+  async function guardarFinalizada(visita) {
+    // A visita acabou de ser criada pelo próprio técnico: não depende de tecnicoId/createdAt.
+    const item = { ...enxuta([visita])[0], ...camposDeLancamento(visita) };
+    if (!item._lanc) return;
+    finalizadas.set(item.id, item);
+    try {
+      const usuario = await usuarioParaCopia();
+      const base = cacheVisitas || lerCopiaVisitas(usuario);
+      if (!usuario || !base || visita.tecnicoId !== usuario) return;
+      const porId = new Map(base.visitas.map((v) => [v.id, v]));
+      porId.set(item.id, item);
+      cacheVisitas = { em: base.em, visitas: [...porId.values()] };
+      gravarCopiaVisitas(usuario, base.em, cacheVisitas.visitas);
+    } catch (erro) { registrar('guardar visita finalizada', erro); }
   }
 
   function usuarioDaSessao() {
@@ -747,13 +831,14 @@
   function gravarCopiaVisitas(usuario, em, visitas) {
     if (!usuario) return;
     try {
-      let lista = enxuta(visitas);
+      let lista = enxuta(visitas, usuario);
       let texto = JSON.stringify({ em, usuario, visitas: lista });
       if (texto.length > LIMITE_CACHE_VISITAS) {
         lista.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
         lista = lista.slice(0, Math.max(1, Math.floor(lista.length * LIMITE_CACHE_VISITAS / texto.length)));
         texto = JSON.stringify({ em, usuario, visitas: lista });
       }
+      for (const antiga of CHAVES_CACHE_ANTIGAS) localStorage.removeItem(antiga);
       localStorage.setItem(CHAVE_CACHE_VISITAS, texto);
     } catch { /* cota cheia ou armazenamento bloqueado: segue sem cópia */ }
   }
@@ -766,9 +851,10 @@
   // Sem clienteId a lista é completa; com ele é parcial e só se mescla à cópia existente.
   async function aproveitarListaDoApp(url, resposta) {
     try {
-      const lista = enxuta(await resposta.json());
+      const corpo = await resposta.json();
       const usuario = await usuarioParaCopia();
       if (!usuario) return;
+      const lista = enxuta(corpo, usuario);
       if (!url.searchParams.has('clienteId')) {
         cacheVisitas = { em: Date.now(), visitas: lista };
         estadoLista = '';
@@ -793,10 +879,13 @@
     buscaVisitas = (async () => {
       const resposta = await fetch('/api/visitas', { credentials: 'same-origin', vxPropria: true });
       if (!resposta.ok) throw new Error('HTTP ' + resposta.status);
-      const lista = enxuta(await resposta.json());
+      const corpo = await resposta.json();
+      let usuario = null;
+      try { usuario = await usuarioParaCopia(); } catch { /* sem usuário: lista sem campos de lançamento */ }
+      const lista = enxuta(corpo, usuario);
       cacheVisitas = { em: Date.now(), visitas: lista };
       estadoLista = '';
-      gravarCopiaVisitas(await usuarioParaCopia(), cacheVisitas.em, lista);
+      gravarCopiaVisitas(usuario, cacheVisitas.em, lista);
       return lista;
     })().finally(() => { buscaVisitas = null; });
     return buscaVisitas;
