@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — lançar visita no GLPI
 // @namespace    otowm.vortex
-// @version      1.9.1
+// @version      1.10.0
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-glpi.user.js
@@ -16,6 +16,7 @@
 // @grant        GM_registerMenuCommand
 // @connect      ts.net
 // @grant        unsafeWindow
+// @require      https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js#sha256=18ae399f81182bc9de916e9c77b195df20cc58d6f2d55a62b085a299f1bf1780
 // @sandbox      JavaScript
 // ==/UserScript==
 
@@ -176,8 +177,44 @@
     return `${navegador} · ${sistema}`;
   }
 
-  if (typeof module !== 'undefined' && module.exports) module.exports = { montarLancamento, opcaoDuracao, mesclarVinculo, normalizarUrlServidor, nomeAparelho };
+  // Link de configuração da sincronização: payload = base64url de {v:1,u:url,t:token}.
+  const LINK_SYNC_BASE = 'https://vortexom30.replit.app/#vx-sync=';
+  function montarLinkSync(cfg) {
+    const bin = unescape(encodeURIComponent(JSON.stringify({ v: 1, u: cfg.url, t: cfg.token }))); // UTF-8 em bytes
+    return LINK_SYNC_BASE + btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  // Devolve { url, token } ou null se o payload for inválido.
+  function lerPayloadSync(bruto) {
+    try {
+      const b64 = String(bruto || '').replace(/-/g, '+').replace(/_/g, '/');
+      if (!/^[A-Za-z0-9+/]+$/.test(b64)) return null;
+      const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+      const dados = JSON.parse(decodeURIComponent(escape(bin)));
+      if (!dados || dados.v !== 1 || typeof dados.u !== 'string' || typeof dados.t !== 'string') return null;
+      const url = normalizarUrlServidor(dados.u);
+      const token = texto(dados.t);
+      return url && token.length >= 32 ? { url, token } : null;
+    } catch { return null; }
+  }
+
+  if (typeof module !== 'undefined' && module.exports) module.exports = { montarLancamento, opcaoDuracao, mesclarVinculo, normalizarUrlServidor, nomeAparelho, montarLinkSync, lerPayloadSync };
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+  // Link de configuração (#vx-sync=): lido e apagado do endereço já na partida, antes do roteador
+  // do app e antes de qualquer rede. O valor nunca é logado.
+  const linkSyncRecebido = (() => {
+    try {
+      const partes = location.hash.slice(1).split('&');
+      const i = partes.findIndex((p) => p.startsWith('vx-sync='));
+      if (i < 0) return null;
+      const bruto = partes[i].slice('vx-sync='.length);
+      partes.splice(i, 1);
+      const resto = partes.filter(Boolean).join('&');
+      history.replaceState(history.state, '', location.pathname + location.search + (resto ? '#' + resto : ''));
+      return bruto;
+    } catch { return null; }
+  })();
 
   const pagina = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const registrar = (etapa, erro) => console.warn('[vortex-glpi]', etapa, erro);
@@ -1844,6 +1881,33 @@
     return ok ? `Servidor: sincronizado às ${horaLocal(ok)}` : 'Servidor: aguardando a primeira sincronização';
   }
 
+  // Testa /saude e /vinculos como o menu sempre fez; não grava nada.
+  async function testarServidor(cfg) {
+    try {
+      const saude = await pedidoServidor('GET', '/saude', null, cfg, false);
+      if (saude.json?.ok !== true) return { ok: false, motivo: 'outro' };
+      await pedidoServidor('GET', '/vinculos?desde=' + Date.now(), null, cfg);
+      return { ok: true };
+    } catch (erro) {
+      return erro?.status === 401 ? { ok: false, motivo: 'token' } : { ok: false, motivo: 'rede', mensagem: erro?.message || 'erro desconhecido' };
+    }
+  }
+
+  // Grava a configuração (menu e link usam o mesmo caminho); servidor novo recomeça do zero.
+  function gravarConfigSync(cfg, urlAtual) {
+    const trocou = cfg.url !== urlAtual;
+    GM_setValue('vxSyncUrl', cfg.url);
+    GM_setValue('vxSyncToken', cfg.token);
+    GM_deleteValue('vxSyncErro');
+    GM_deleteValue('vxSyncFalhaEm');
+    if (trocou) {
+      GM_deleteValue('vxSyncCursor');
+      const ids = new Set([...Object.keys(GM_getValue('vxGlpiLancados', {})), ...Object.keys(GM_getValue('vxGlpiDescartesProvaveis', {}))]);
+      marcarSync([...ids]);
+      clearTimeout(temporizadorSync);
+    }
+  }
+
   async function configurarSincronizacao() {
     const urlAtual = texto(GM_getValue('vxSyncUrl', ''));
     const entrada = window.prompt('Endereço do servidor de sincronização (https://…).\nDeixe vazio para desligar.', urlAtual);
@@ -1859,27 +1923,16 @@
     if (token === null) return;
     if (!texto(token)) { window.alert('Informe o token.'); return; }
     const cfg = { url, token: texto(token) };
-    try {
-      const saude = await pedidoServidor('GET', '/saude', null, cfg, false);
-      if (saude.json?.ok !== true) { window.alert('O endereço respondeu, mas não é o servidor de sincronização.'); return; }
-      await pedidoServidor('GET', '/vinculos?desde=' + Date.now(), null, cfg);
-    } catch (erro) {
-      window.alert(erro?.status === 401 ? 'Token recusado pelo servidor.' : 'Não consegui falar com o servidor: ' + (erro?.message || 'erro desconhecido') + '.');
+    const teste = await testarServidor(cfg);
+    if (!teste.ok) {
+      window.alert(teste.motivo === 'outro' ? 'O endereço respondeu, mas não é o servidor de sincronização.'
+        : teste.motivo === 'token' ? 'Token recusado pelo servidor.'
+          : 'Não consegui falar com o servidor: ' + teste.mensagem + '.');
       return;
     }
-    const trocou = url !== urlAtual;
-    GM_setValue('vxSyncUrl', url);
-    GM_setValue('vxSyncToken', cfg.token);
-    GM_deleteValue('vxSyncErro');
-    GM_deleteValue('vxSyncFalhaEm');
-    if (trocou) {
-      // Servidor novo: recomeça do zero e envia tudo o que já existe neste aparelho.
-      GM_deleteValue('vxSyncCursor');
-      const ids = new Set([...Object.keys(GM_getValue('vxGlpiLancados', {})), ...Object.keys(GM_getValue('vxGlpiDescartesProvaveis', {}))]);
-      marcarSync([...ids]);
-      clearTimeout(temporizadorSync);
-    }
+    gravarConfigSync(cfg, urlAtual);
     window.alert('Sincronização configurada.');
+    registrarMenuOutroAparelho();
     iniciarSincronizacao();
     sincronizarServidor('manual');
   }
@@ -1903,12 +1956,140 @@
     setInterval(() => { if (document.visibilityState !== 'hidden') sincronizarServidor('foco'); }, 60 * 1000);
   }
 
+  // Diálogo próprio (estilos inline: o CSS do GLPI quebra a classe `small` dentro do #page).
+  // botoes: [{ texto, valor, primario }]; resolve com o valor do botão ou null (Esc/fundo).
+  function dialogoSync(titulo, conteudo, botoes) {
+    return new Promise((resolver) => {
+      const foco = document.activeElement;
+      const camada = document.createElement('div');
+      camada.setAttribute('data-vx', 'dialogo-sync');
+      camada.setAttribute('role', 'dialog');
+      camada.setAttribute('aria-modal', 'true');
+      camada.setAttribute('aria-label', titulo);
+      camada.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;padding:16px;background:rgba(0,0,0,.5);box-sizing:border-box;font:14px/1.5 system-ui,sans-serif;color-scheme:light';
+      const caixa = document.createElement('div');
+      caixa.style.cssText = 'width:100%;max-width:380px;max-height:100%;overflow:auto;padding:20px;box-sizing:border-box;border-radius:8px;background:#fff;color:#172033;box-shadow:0 12px 32px rgba(0,0,0,.3);text-align:center';
+      const h = document.createElement('p');
+      h.textContent = titulo;
+      h.style.cssText = 'margin:0 0 12px;font-size:18px;font-weight:600;line-height:1.35';
+      caixa.append(h, ...conteudo);
+      const linha = document.createElement('div');
+      linha.style.cssText = 'display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:14px';
+      const fechar = (valor) => { document.removeEventListener('keydown', tecla, true); camada.remove(); if (foco?.isConnected) foco.focus(); resolver(valor); };
+      const tecla = (e) => { if (e.key === 'Escape') { e.stopPropagation(); fechar(null); } };
+      let primeiro;
+      for (const b of botoes) {
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.textContent = b.texto;
+        el.style.cssText = 'padding:8px 14px;border-radius:6px;font:14px system-ui,sans-serif;cursor:pointer;border:1px solid #64748b;' + (b.primario ? 'background:#206bc4;border-color:#206bc4;color:#fff' : 'background:#fff;color:#172033');
+        el.onclick = () => (b.aoClicar ? b.aoClicar(el) : fechar(b.valor));
+        linha.append(el);
+        primeiro = primeiro || el;
+      }
+      caixa.append(linha);
+      camada.append(caixa);
+      camada.addEventListener('mousedown', (e) => { if (e.target === camada) fechar(null); });
+      document.addEventListener('keydown', tecla, true);
+      document.body.appendChild(camada);
+      primeiro?.focus();
+    });
+  }
+
+  function paragrafoSync(texto_, estilo = '') {
+    const p = document.createElement('p');
+    p.textContent = texto_;
+    p.style.cssText = 'margin:8px 0;font-size:14px;line-height:1.5;' + estilo;
+    return p;
+  }
+
+  // QR local (SVG em um só <path>): nada sai do aparelho. Correção de erro M.
+  function desenharQr(texto_) {
+    const qr = qrcode(0, 'M');
+    qr.addData(texto_, 'Byte');
+    qr.make();
+    const n = qr.getModuleCount();
+    const margem = 4;
+    let d = '';
+    for (let l = 0; l < n; l++) for (let c = 0; c < n; c++) if (qr.isDark(l, c)) d += `M${c + margem} ${l + margem}h1v1h-1z`;
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${n + margem * 2} ${n + margem * 2}`);
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', 'QR code de configuração da sincronização');
+    svg.setAttribute('shape-rendering', 'crispEdges');
+    svg.style.cssText = 'display:block;width:100%;max-width:320px;height:auto;margin:0 auto;background:#fff';
+    const fundo = document.createElementNS(NS, 'rect');
+    fundo.setAttribute('width', '100%'); fundo.setAttribute('height', '100%'); fundo.setAttribute('fill', '#fff');
+    const caminho = document.createElementNS(NS, 'path');
+    caminho.setAttribute('d', d); caminho.setAttribute('fill', '#000');
+    svg.append(fundo, caminho);
+    return svg;
+  }
+
+  async function configurarOutroAparelho() {
+    const cfg = configSync();
+    if (!cfg) { window.alert('A sincronização não está configurada. Use "Configurar sincronização".'); return; }
+    const link = montarLinkSync(cfg);
+    let svg;
+    try { svg = desenharQr(link); } catch (erro) { avisoSync('qr', erro?.message); window.alert('Não consegui gerar o QR code.'); return; }
+    const campo = document.createElement('textarea');
+    campo.readOnly = true; campo.rows = 3; campo.value = link;
+    campo.setAttribute('aria-label', 'Link de configuração');
+    campo.style.cssText = 'display:block;width:100%;box-sizing:border-box;margin:10px 0 0;padding:6px;font:11px/1.3 monospace;border:1px solid #cbd5e1;border-radius:4px;background:#f8fafc;color:#172033;resize:none';
+    campo.onfocus = () => campo.select();
+    const copiar = async (botao) => {
+      try { await navigator.clipboard.writeText(link); } catch {
+        campo.select();
+        try { document.execCommand('copy'); } catch { /* o link continua selecionado */ }
+      }
+      botao.textContent = 'Link copiado';
+    };
+    await dialogoSync('Configurar outro aparelho', [
+      paragrafoSync('Leia o QR code com a câmera do outro aparelho ou envie o link a ele.', 'color:#475569'),
+      svg, campo,
+      paragrafoSync('Este código dá acesso à sincronização. Não compartilhe em grupos.', 'font-weight:600;color:#b42318'),
+    ], [{ texto: 'Copiar link', aoClicar: copiar, primario: true }, { texto: 'Fechar', valor: null }]);
+  }
+
+  // Recebe o link já lido na partida: valida, pergunta se for diferente, testa e só então grava.
+  async function receberLinkSync(bruto) {
+    const cfg = lerPayloadSync(bruto);
+    if (!cfg) { faixa('Link de sincronização inválido.'); return; }
+    const atual = configSync();
+    if (atual && atual.url === cfg.url && atual.token === cfg.token) { faixa('Sincronização já estava configurada.'); return; }
+    if (atual) {
+      const ok = await dialogoSync('Substituir a sincronização?', [
+        paragrafoSync('Este aparelho já sincroniza com:'), paragrafoSync(atual.url, 'font-weight:600;word-break:break-all'),
+        paragrafoSync('O link novo aponta para:'), paragrafoSync(cfg.url, 'font-weight:600;word-break:break-all'),
+      ], [{ texto: 'Substituir', valor: true, primario: true }, { texto: 'Manter a atual', valor: false }]);
+      if (!ok) { faixa('Configuração atual mantida.'); return; }
+    }
+    const teste = await testarServidor(cfg);
+    if (!teste.ok) {
+      faixa(teste.motivo === 'token' ? 'Sincronização não configurada: token recusado pelo servidor.' : 'Sincronização não configurada: o servidor não respondeu.');
+      return;
+    }
+    gravarConfigSync(cfg, atual ? atual.url : '');
+    registrarMenuOutroAparelho();
+    faixa('Sincronização configurada.');
+    iniciarSincronizacao();
+    sincronizarServidor('manual');
+  }
+
+  let menuOutroAparelho = false;
+  function registrarMenuOutroAparelho() {
+    if (menuOutroAparelho || !configSync() || typeof GM_registerMenuCommand !== 'function') return;
+    try { GM_registerMenuCommand('Configurar outro aparelho', configurarOutroAparelho); menuOutroAparelho = true; } catch (erro) { avisoSync('menu', erro); }
+  }
+
   function registrarMenu() {
     if (typeof GM_registerMenuCommand !== 'function') return;
     try {
       GM_registerMenuCommand('Configurar sincronização', configurarSincronizacao);
       GM_registerMenuCommand('Sincronizar agora', sincronizarAgora);
     } catch (erro) { avisoSync('menu', erro); }
+    registrarMenuOutroAparelho();
   }
 
   guardarRascunhos(rascunhos());
@@ -1916,4 +2097,5 @@
   if (location.hostname === 'vortexom30.replit.app') iniciarVortex();
   if (location.hostname === 'suporte.om30.cloud') iniciarGlpi();
   iniciarSincronizacao();
+  if (linkSyncRecebido !== null) receberLinkSync(linkSyncRecebido).catch((erro) => avisoSync('link', erro?.message));
 })();
