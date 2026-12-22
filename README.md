@@ -26,7 +26,7 @@ Versão **1.8.2**. Os apontamentos do "Histórico desta unidade" (painel e faixa
 - Na assinatura expandida, **Assinar na horizontal** gira a tela (Android, em tela cheia). Onde o navegador não deixa travar a orientação (iPhone, por exemplo), aparece “Gire o celular para a horizontal”. O traço não se perde ao girar.
 - Recupera as unidades do cache quando a busca falha. A pílula de pendências mostra os apontamentos da unidade e a data da última consulta.
 - Câmera em alta resolução: o app abria a câmera em 640×480; o script pede 1920×1440 e a foto sai com até 1600 px.
-- Na Nova Visita, o formulário "Relatório de Atendimento Técnico - Saúde" já vem escolhido.
+- Na Nova Visita, o formulário "Relatório de Atendimento Técnico - Saúde" já vem escolhido. Depois de finalizar, o script aguarda o toque em **Avançar** para selecionar o formulário da próxima ficha, evitando iniciar o relógio e criar um rascunho vazio.
 - Prepara o app para abrir offline e direciona o login para a página de acesso do cliente.
 
 Abra o sistema com internet antes de usar o modo offline, para preparar o cache.

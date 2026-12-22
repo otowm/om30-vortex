@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.8.5
+// @version      1.8.6
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.8.5';
+  const VERSAO = '1.8.6';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -281,6 +281,7 @@
       if (entradaFila) {
         const id = registro.id;
         this.transaction.addEventListener('complete', () => {
+          aguardarProximaVisita(id);
           void apagarCopia(id).catch(erroCopia);
         }, { once: true });
       }
@@ -566,6 +567,7 @@
         const id = JSON.parse(await corpo)?.clientVisitId;
         const visita = await resposta.clone().json();
         if (id && typeof visita?.id === 'string' && visita.id.trim() && !visita._queued) {
+          aguardarProximaVisita(id);
           void apagarCopia(id).catch(erroCopia);
         }
       } catch { /* POST sem clientVisitId */ }
@@ -2648,15 +2650,38 @@
   // ainda não tem formulário e uma vez por ficha: se a pessoa trocar, fica a escolha dela.
   const FORMULARIO_PADRAO = 'relatorio de atendimento tecnico - saude';
   let formularioEscolhidoPara = null;
-  function preSelecionarFormulario() {
+  let visitaFinalizada = null;
+
+  // Ao finalizar, o app volta à etapa 1 sem mudar a rota. Selecionar o
+  // formulário nesse momento já iniciaria o relógio e o autossalvamento.
+  function aguardarProximaVisita(id) {
     if (!naVisita()) return;
+    const atual = lerRascunho();
+    if (atual && atual.clientVisitId !== id) return;
+    visitaFinalizada = id;
+    formularioEscolhidoPara = null;
+  }
+
+  window.addEventListener('click', e => {
+    if (!visitaFinalizada || !naVisita()) return;
+    const avancar = e.target.closest?.('button[data-testid="button-avancar-step0"]');
+    if (!avancar) return;
+    visitaFinalizada = null;
+    if (preSelecionarFormulario(avancar)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
+
+  function preSelecionarFormulario(avancar) {
+    if (!naVisita() || visitaFinalizada) return;
     const gatilho = document.querySelector('button[data-testid="select-formulario"]');
     if (!gatilho || gatilho.getAttribute('aria-expanded') === 'true') return;
     // Com formulário já escolhido (rascunho retomado), o gatilho mostra o nome dele.
     const atual = normalizar(gatilho.textContent);
     if (atual && atual !== 'formulario padrao' && !atual.startsWith('selecione')) return;
     const d = lerRascunho();
-    if (d?.selectedTemplateId) return;
+    if (!avancar && d?.selectedTemplateId) return;
     const ficha = d?.clientVisitId || 'nova';
     if (formularioEscolhidoPara === ficha) return;
     formularioEscolhidoPara = ficha;
@@ -2664,21 +2689,32 @@
     gatilho.click();
     let tentativas = 0;
     const escolher = () => {
+      if (!gatilho.isConnected || visitaFinalizada || !naVisita()) return;
       const opcao = [...document.querySelectorAll('[role="option"]')]
         .find((o) => normalizar(o.textContent) === FORMULARIO_PADRAO);
-      if (opcao) { opcao.click(); return; }
+      if (opcao) {
+        opcao.click();
+        if (avancar) setTimeout(() => {
+          if (avancar.isConnected && naVisita() && normalizar(gatilho.textContent) === FORMULARIO_PADRAO) avancar.click();
+        }, 50);
+        return;
+      }
       if (++tentativas < 20) { setTimeout(escolher, 50); return; }
       if (gatilho.getAttribute('aria-expanded') === 'true') {
         document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       }
     };
     setTimeout(escolher, 50);
+    return true;
   }
 
   function mudouRota() {
     finalizacao = null;
     novaAposSalvar = null;
-    if (!naVisita()) formularioEscolhidoPara = null;
+    if (!naVisita()) {
+      formularioEscolhidoPara = null;
+      visitaFinalizada = null;
+    }
     fecharTela();
     fecharConfirmacao();
     sairHorizontal();
