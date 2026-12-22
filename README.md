@@ -19,7 +19,7 @@ Versão **1.8.2**. Os apontamentos do "Histórico desta unidade" (painel e faixa
 - Guarda até 30 rascunhos por usuário durante 30 dias. Abra **Rascunhos** na home ou na nuvenzinha para retomar, ver fotos ou excluir.
 - Na Nova Visita, toque no **disquete ao lado de Avançar** para guardar a ficha neste aparelho e começar outra. Aguarde a nova ficha aparecer. Se a gravação completa não for confirmada, a ficha permanece aberta.
 - **Finalizar e Gerar PDF** coloca a visita na fila da nuvenzinha mesmo com internet. Acompanhe o envio ou tente novamente pela nuvem. Até a confirmação, a visita fica pendente no aparelho. O PDF fica disponível no Histórico após a confirmação.
-- Permite reiniciar o horário de início para agora, escolher outro horário (no dia de hoje, até a hora atual) e descartar o rascunho.
+- Em **Ajustar horários**, confira a data e preencha o início e o término reais. Para atendimentos de outro dia, o término é obrigatório no ajuste. Marque **Terminou no dia seguinte** se atravessou a meia-noite. Confira a duração e toque em **Usar este horário**. A ficha recarrega. Confira o período acima de **Finalizar**. O relógio do site pode continuar contando até agora; o ajuste é aplicado ao gravar a pendência. Não altera fichas já enfileiradas.
 - Em Agendar, abre o formulário de “Novo Agendamento” como modal, em vez de no fim da página. Esc ou um clique fora recarregam a página para fechar.
 - No bloco de fotos/evidências, **Ver fotos (N)** ao lado do título abre as fotos ampliadas. O X da miniatura e o **Remover** do visualizador pedem confirmação antes de excluir.
 - Na lista de unidades da Nova Visita, um campo de busca filtra as opções (sem diferenciar acentos e maiúsculas), e a lista não volta mais ao topo ao rolar no celular.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.8.4
+// @version      1.8.5
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.8.4';
+  const VERSAO = '1.8.5';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -234,6 +234,7 @@
   async function apagarCopia(id) {
     encerrados.add(id);
     await operar(await bancoCopias(), 'drafts', 'readwrite', (store) => store.delete(id));
+    removeItem.call(ls, chaveHorario(id));
     mudouLista();
   }
 
@@ -246,7 +247,15 @@
     idb.put = function (registro, chave) {
       const rascunho = doApp(this);
       if (rascunho && congelado) return this.getKey(chave);
-      const req = putNativo.apply(this, arguments);
+      const entradaFila = this.transaction.db.name === 'vt-offline' && this.name === 'outbox' &&
+        registro?.id && registro.body?.clientVisitId === registro.id && registro.attempts === 0;
+      // O Vortex reconstrói o corpo depois da falha de rede. Corrigir antes
+      // do put garante que tanto a página quanto o service worker leiam o período.
+      if (entradaFila) {
+        const periodo = horarioDaVisita(registro.id);
+        if (periodo) registro = { ...registro, body: { ...registro.body, ...periodo } };
+      }
+      const req = arguments.length > 1 ? putNativo.call(this, registro, chave) : putNativo.call(this, registro);
       if (rascunho && registro?.clientVisitId) {
         // Guarda o mesmo instantâneo mesmo se o app alterar o objeto em seguida.
         const copia = structuredClone(registro);
@@ -269,8 +278,7 @@
         }
       }
       // Em falha de rede, k6e grava no outbox antes de devolver _queued ao app.
-      if (this.transaction.db.name === 'vt-offline' && this.name === 'outbox' &&
-          registro?.id && registro.body?.clientVisitId === registro.id && registro.attempts === 0) {
+      if (entradaFila) {
         const id = registro.id;
         this.transaction.addEventListener('complete', () => {
           void apagarCopia(id).catch(erroCopia);
@@ -536,7 +544,15 @@
     let resposta;
     if (auth) consultandoUsuario = true;
     try {
-      resposta = await redeOriginal.apply(this, arguments);
+      let parametros = arguments;
+      if (envio && naVisita()) {
+        // Se o app enviar diretamente, usar o mesmo período que iria para a fila.
+        let dados;
+        try { dados = JSON.parse(await corpo); } catch { /* sem corpo JSON */ }
+        const periodo = dados?.clientVisitId && horarioDaVisita(dados.clientVisitId);
+        if (periodo) parametros = [entrada, { ...opcoes, body: JSON.stringify({ ...dados, ...periodo }) }];
+      }
+      resposta = await redeOriginal.apply(this, parametros);
     } catch (erro) {
       if (auth && !(opcoes?.signal ?? entrada?.signal)?.aborted) {
         usarSessaoOffline = true;
@@ -1196,7 +1212,7 @@
       `<p class="text-xs text-muted-foreground" data-vx="offline"></p></div></div>`;
     const linhaRascunho = caixa.querySelector('[data-vx="rascunho"]');
     linhaRascunho.textContent = textoRascunho();
-    const ajustar = botao('Reiniciar horário ou descartar', 'block text-xs font-medium text-primary hover:underline', abrirAjuste);
+    const ajustar = botao('Ajustar data e horários ou descartar', 'block text-xs font-medium text-primary hover:underline', abrirAjuste);
     ajustar.dataset.vx = 'ajuste-nuvem';
     ajustar.hidden = !lerRascunho();
     linhaRascunho.after(ajustar);
@@ -1216,7 +1232,22 @@
   const doisDigitos = (n) => String(n).padStart(2, '0');
   const horaDe = (data) => doisDigitos(data.getHours()) + ':' + doisDigitos(data.getMinutes());
 
-  async function ajustarRascunho(descartar = false, inicio) {
+  const diaLocal = data => `${data.getFullYear()}-${doisDigitos(data.getMonth() + 1)}-${doisDigitos(data.getDate())}`;
+  // O autossalvamento do app descarta campos extras. Manter só os dois
+  // instantes, separados pelo UUID da visita, inclusive ao trocar de rascunho.
+  const chaveHorario = id => 'vxHorario:' + id;
+  function horarioDaVisita(id) {
+    const ajuste = lerJson(ls, chaveHorario(id));
+    if (!ajuste || !(ajuste.inicio < ajuste.fim && ajuste.fim <= Date.now())) return null;
+    const inicio = new Date(ajuste.inicio);
+    return {
+      data: diaLocal(inicio).split('-').reverse().join('/'),
+      horaInicio: horaDe(inicio), horaFim: horaDe(new Date(ajuste.fim)),
+      duracaoSegundos: (ajuste.fim - ajuste.inicio) / 1000,
+    };
+  }
+
+  async function ajustarRascunho(descartar = false, inicio, fim) {
     if (congelado) return;
     const d = lerRascunho();
     if (!d) return;
@@ -1237,7 +1268,17 @@
           ...d, clienteScope, inicioMs: alvo.getTime(), dataAtualIso: alvo.toISOString(),
           horaInicio: horaDe(alvo), salvoEm: agora.toISOString(),
         };
-        await operar(db, 'drafts', 'readwrite', (store) => putNativo.call(store, registro, chave));
+        const chaveFim = chaveHorario(d.clientVisitId);
+        const anterior = getItem.call(ls, chaveFim);
+        if (fim) setItem.call(ls, chaveFim, JSON.stringify({ inicio: alvo.getTime(), fim: fim.getTime() }));
+        else removeItem.call(ls, chaveFim);
+        try {
+          await operar(db, 'drafts', 'readwrite', (store) => putNativo.call(store, registro, chave));
+        } catch (erro) {
+          if (anterior === null) removeItem.call(ls, chaveFim);
+          else setItem.call(ls, chaveFim, anterior);
+          throw erro;
+        }
         gravarSessao(registro);
         await guardar(registro);
         atualizado = registro;
@@ -1267,8 +1308,8 @@
     const fundo = document.createElement('div');
     fundo.setAttribute('data-testid', 'vx-ajuste');
     fundo.style.cssText = 'position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.6)';
-    fundo.innerHTML = '<div class="w-full max-w-sm rounded-lg border bg-background p-5 shadow-lg text-foreground space-y-3" role="dialog" aria-modal="true">' +
-      '<p class="text-base font-semibold">Horário de início</p>' +
+    fundo.innerHTML = '<div style="max-height:90dvh;overflow:auto" class="w-full max-w-sm rounded-lg border bg-background p-5 shadow-lg text-foreground space-y-3" role="dialog" aria-modal="true">' +
+      '<p class="text-base font-semibold">Horários do atendimento</p>' +
       '<p class="text-sm text-muted-foreground" data-vx="texto"></p>' +
       '<div class="flex flex-col gap-2" data-vx="botoes"></div></div>';
     const texto = fundo.querySelector('[data-vx="texto"]');
@@ -1288,37 +1329,54 @@
 
     if (d) {
       const dia = d.dataAtualIso ? ` de ${new Date(d.dataAtualIso).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })}` : '';
-      texto.textContent = `Início atual: ${d.horaInicio || '?'}${dia}. "Começar agora" ou "Usar este horário" mantêm o que já foi preenchido e trocam só o horário de hoje. "Descartar" apaga o rascunho inteiro.`;
-      botao(`Começar agora (${horaDe(new Date())})`, 'bg-primary text-primary-foreground', () => { fechar(); void ajustarRascunho(); });
-
-      // Horário escolhido manualmente (sempre no dia de hoje, nunca no futuro).
-      const linha = document.createElement('div');
-      linha.className = 'flex gap-2';
-      const campoHora = document.createElement('input');
-      campoHora.type = 'time';
-      campoHora.required = true;
-      campoHora.setAttribute('aria-label', 'Novo horário de início');
-      campoHora.className = 'h-10 flex-1 rounded-md border border-input bg-background px-3 text-sm';
-      campoHora.value = d.horaInicio && /^\d{2}:\d{2}$/.test(d.horaInicio) ? d.horaInicio : horaDe(new Date());
-      const usar = document.createElement('button');
-      usar.type = 'button';
-      usar.className = 'inline-flex items-center justify-center rounded-md text-sm font-medium h-10 px-3 border border-input hover:bg-accent';
-      usar.textContent = 'Usar este horário';
+      texto.textContent = `Início atual: ${d.horaInicio || '?'}${dia}. Informe os horários reais. Sem término, vale a hora de finalizar.`;
+      const campo = (tipo, nome, valor) => {
+        const label = elemento('label', 'text-sm', nome);
+        const input = elemento('input', 'block w-full h-10 rounded-md border border-input bg-background px-3 text-sm');
+        input.type = tipo;
+        input.value = valor;
+        label.append(input);
+        botoes.append(label);
+        return input;
+      };
+      const original = new Date(d.inicioMs || d.dataAtualIso || Date.now());
+      const ajuste = horarioDaVisita(d.clientVisitId);
+      const data = campo('date', 'Data do atendimento', diaLocal(original));
+      data.max = diaLocal(new Date());
+      const campoHora = campo('time', 'Início', d.horaInicio || horaDe(original));
+      const campoFim = campo('time', 'Término (opcional)', ajuste?.horaFim || '');
+      const diaSeguinte = campo('checkbox', 'Terminou no dia seguinte ', '');
+      diaSeguinte.className = 'align-middle';
+      diaSeguinte.checked = !!ajuste && diaLocal(new Date(d.inicioMs + ajuste.duracaoSegundos * 1000)) !== data.value;
+      const duracao = elemento('p', 'text-sm font-medium');
       const erro = document.createElement('p');
       erro.className = 'text-xs text-destructive';
       erro.hidden = true;
-      usar.addEventListener('click', () => {
-        const m = /^(\d{2}):(\d{2})$/.exec(campoHora.value);
-        const agora = new Date();
-        const alvo = m ? new Date(agora.getFullYear(), agora.getMonth(), agora.getDate(), +m[1], +m[2]) : null;
-        if (!alvo) { erro.textContent = 'Informe um horário válido.'; erro.hidden = false; return; }
-        if (alvo.getTime() > agora.getTime()) { erro.textContent = 'O início não pode ser depois de agora.'; erro.hidden = false; return; }
+      botoes.append(duracao, erro);
+      const calcular = () => {
+        const inicio = new Date(`${data.value}T${campoHora.value}`);
+        const fim = campoFim.value ? new Date(`${data.value}T${campoFim.value}`) : null;
+        if (fim && diaSeguinte.checked) fim.setDate(fim.getDate() + 1);
+        const minutos = fim ? (fim - inicio) / 60000 : 0;
+        erro.textContent = !data.value || isNaN(inicio) ? 'Informe um horário válido.'
+          : inicio > Date.now() ? 'O início não pode ser depois de agora.'
+          : !fim && (diaSeguinte.checked || data.value !== data.max) ? 'Informe o término do atendimento anterior.'
+          : fim && !(minutos > 0) ? 'O término precisa ser depois do início.'
+          : fim > Date.now() ? 'O término não pode ser depois de agora.' : '';
+        erro.hidden = !erro.textContent;
+        duracao.textContent = erro.hidden && fim ? `Duração: ${Math.floor(minutos / 60)}h ${minutos % 60}min` : '';
+        return { inicio, fim };
+      };
+      botoes.addEventListener('input', calcular);
+      calcular();
+      const usar = botao('Usar este horário', 'bg-primary text-primary-foreground', () => {
+        const { inicio, fim } = calcular();
+        if (!erro.hidden) return;
         fechar();
-        void ajustarRascunho(false, alvo);
+        void ajustarRascunho(false, inicio, fim);
       });
-      campoHora.addEventListener('keydown', (e) => { if (e.key === 'Enter') usar.click(); });
-      linha.append(campoHora, usar);
-      botoes.append(linha, erro);
+      for (const input of [campoHora, campoFim]) input.addEventListener('keydown', e => { if (e.key === 'Enter') usar.click(); });
+      botao(`Começar agora (${horaDe(new Date())})`, 'border border-input', () => { fechar(); void ajustarRascunho(); });
 
       const descartar = botao('Descartar rascunho', 'border border-destructive/50 text-destructive', () => {
         if (descartar.dataset.confirmar) { fechar(); void ajustarRascunho(true); return; }
@@ -1338,9 +1396,24 @@
 
   function montarBotaoInicio() {
     if (!location.pathname.startsWith('/nova-visita')) return;
+    const finalizar = document.querySelector('button[data-testid="button-finalizar"]');
+    if (finalizar) {
+      const d = lerRascunho();
+      const periodo = d && horarioDaVisita(d.clientVisitId);
+      const grupo = finalizar.parentElement;
+      let ajustar = grupo.querySelector('[data-vx="periodo"]');
+      if (!ajustar) {
+        ajustar = botao('Ajustar horários', 'w-full text-sm font-medium text-primary', abrirAjuste);
+        ajustar.dataset.vx = 'periodo';
+        grupo.prepend(ajustar);
+      }
+      atualizarTexto(ajustar, periodo
+        ? `${periodo.data} · ${periodo.horaInicio}–${periodo.horaFim} · Ajustar`
+        : 'Ajustar horários');
+    }
     for (const rotulo of document.querySelectorAll('p.uppercase')) {
       const t = rotulo.textContent.trim();
-      if (t !== 'Início' && t !== 'Start') continue;
+      if (!['Início', 'Start', 'Hora de Início', 'Start Time'].includes(t)) continue;
       const quadro = rotulo.parentElement;
       if (!quadro || quadro.querySelector('[data-vx="ajustar"]')) continue;
       const b = document.createElement('button');
