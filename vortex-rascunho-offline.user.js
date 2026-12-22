@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.8.6
+// @version      1.8.7
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.8.6';
+  const VERSAO = '1.8.7';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -1221,11 +1221,148 @@
     const link = linkLista('Rascunhos (0)', 'block text-xs font-medium text-primary hover:underline');
     link.dataset.vx = 'lista-nuvem';
     ajustar.after(link);
+    const fila = botao('Pendentes de envio (…)', link.className, abrirEnvios);
+    fila.dataset.vx = 'envios';
+    link.after(fila);
+    void contarEnvios(fila);
     const linhaOffline = caixa.querySelector('[data-vx="offline"]');
     linhaOffline.textContent = 'Offline: verificando…';
     textoOffline().then((t) => { linhaOffline.textContent = t; });
     alvo.appendChild(caixa);
   }
+
+  // A fila nativa é compartilhada pelo navegador. O contador é o do aparelho;
+  // só exibir conteúdo compatível com o técnico e o cliente da sessão.
+  function envioDaSessao(item) {
+    const u = usuarioAtual();
+    const v = item?.body;
+    if (!u || !v || (v.clienteId != null && String(v.clienteId) !== String(escopoRascunho(u)))) return false;
+    if (v.tecnicoId != null) return String(v.tecnicoId) === String(u.id);
+    return !!u.nome && v.tecnico === u.nome;
+  }
+
+  async function contarEnvios(b) {
+    try {
+      const n = await operar(await bancoOffline(), 'outbox', 'readonly', s => s.count());
+      atualizarTexto(b, `Pendentes de envio (${n})`);
+    } catch { atualizarTexto(b, 'Pendentes de envio (?)'); }
+  }
+
+  function baixarEnvio(item, mensagem) {
+    if (!envioDaSessao(item)) return;
+    try {
+      const arquivo = new Blob([JSON.stringify(item, null, 2)], { type: 'application/json' });
+      const a = elemento('a');
+      a.download = `visita-pendente-${String(item.id).replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
+      a.href = URL.createObjectURL(arquivo);
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      a.click();
+    } catch { mensagem.textContent = 'Não foi possível baixar a cópia. A fila não foi alterada.'; }
+  }
+
+  async function detalhesEnvio(chave, caixa) {
+    caixa.textContent = 'Carregando ficha…';
+    try {
+      const item = await operar(await bancoOffline(), 'outbox', 'readonly', s => s.get(chave));
+      if (!caixa.isConnected || !caixa.parentElement.open) return;
+      if (!envioDaSessao(item)) {
+        caixa.textContent = 'Ficha indisponível nesta fila. Atualize a lista.';
+        return;
+      }
+      const v = item.body;
+      caixa.replaceChildren(detalhesVisita({ bruto: v }, false));
+      const meta = Array.isArray(v.customFieldsMeta) ? v.customFieldsMeta : [];
+      const grupos = agruparFotos({ photos: v.photos, templateValues: v.customFields }, { camposCustom: meta });
+      const assinaturas = [['Assinatura do técnico', v.assinaturaTec], ['Assinatura do responsável', v.assinaturaResp]];
+      for (const campo of meta) {
+        if (campo.tipo === 'assinatura') assinaturas.push([campo.label, v.customFields?.['custom_' + campo.id]]);
+      }
+      for (const [rotulo, src] of assinaturas) {
+        if (typeof src === 'string' && /^data:image\//i.test(src)) grupos.push({ rotulo, fotos: [src] });
+      }
+      for (const { rotulo, fotos } of grupos) {
+        caixa.append(elemento('p', detalheClasse, rotulo));
+        for (const src of fotos) {
+          const midia = elemento(ehVideo(src) ? 'video' : 'img', 'w-full rounded-md bg-white');
+          if (ehVideo(src)) { midia.controls = true; midia.preload = 'none'; }
+          else { midia.loading = 'lazy'; midia.alt = rotulo; }
+          midia.src = src;
+          caixa.append(midia);
+        }
+      }
+      const aviso = elemento('p', detalheClasse, 'A cópia inclui dados pessoais. Guarde o arquivo em local seguro.');
+      caixa.append(aviso, botao('Baixar cópia completa (.json)', acaoClasse + secundaria, () => baixarEnvio(item, aviso)));
+    } catch { caixa.textContent = 'Não foi possível abrir esta ficha.'; }
+  }
+
+  function cartaoEnvio(chave, item) {
+    const v = item.body;
+    const cartao = elemento('details', 'rounded-lg border bg-background p-3');
+    const resumo = elemento('summary', 'cursor-pointer font-medium', v.unidade || 'Sem unidade');
+    const minutos = Number.isFinite(v.duracaoSegundos) ? Math.floor(v.duracaoSegundos / 60) : null;
+    const periodo = [v.data, [v.horaInicio, v.horaFim].filter(Boolean).join('–'),
+      minutos == null ? '' : `${Math.floor(minutos / 60)}h ${minutos % 60}min`].filter(Boolean);
+    resumo.append(elemento('p', detalheClasse, periodo.join(' · ')),
+      elemento('p', 'text-sm', `${item.rejected ? 'Recusada' : 'Pendente'} · Tentativas: ${item.attempts ?? 0}`));
+    if (item.lastError) resumo.append(elemento('p', 'text-xs text-destructive break-words', 'Último erro: ' + item.lastError));
+    const caixa = elemento('div', 'space-y-3 mt-3');
+    cartao.append(resumo, caixa);
+    cartao.addEventListener('toggle', alternarEnvio.bind(null, chave));
+    return cartao;
+  }
+
+  // O listener retém apenas a chave; a ficha completa pode conter muitas fotos.
+  function alternarEnvio(chave, evento) {
+    const cartao = evento.currentTarget;
+    if (cartao.open) void detalhesEnvio(chave, cartao.lastElementChild);
+    else cartao.lastElementChild.replaceChildren();
+  }
+
+  async function listarEnvios(lista) {
+    const painel = elemento('div', 'space-y-3', 'Lendo fila do aparelho…');
+    lista.replaceChildren(painel);
+    try {
+      const linhas = [];
+      let ocultos = 0;
+      await operar(await bancoOffline(), 'outbox', 'readonly', s => {
+        const req = s.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor || !painel.isConnected) return;
+          const item = cursor.value;
+          if (envioDaSessao(item)) linhas.push({ em: item.createdAt || '', el: cartaoEnvio(cursor.primaryKey, item) });
+          else ocultos++;
+          cursor.continue();
+        };
+      });
+      if (!painel.isConnected) return;
+      linhas.sort((a, b) => a.em.localeCompare(b.em));
+      painel.replaceChildren(...linhas.map(x => x.el));
+      if (ocultos) painel.append(elemento('p', detalheClasse, `Fichas sem vínculo confirmado com esta sessão: ${ocultos}.`));
+      if (!ocultos && !linhas.length) painel.textContent = 'Fila vazia. Confira os registros no Histórico.';
+    } catch { painel.textContent = 'Não foi possível ler a fila. Tente atualizar.'; }
+  }
+
+  function abrirEnvios() {
+    const { corpo } = abrirTela('Pendentes de envio', false);
+    const lista = elemento('div', 'mt-3');
+    lista.dataset.vx = 'lista-envios';
+    corpo.append(elemento('p', detalheClasse, 'Toque na unidade para conferir a ficha e baixar uma cópia.'),
+      botao('Atualizar lista', acaoClasse + secundaria, atualizarEnvios), lista);
+    void listarEnvios(lista);
+  }
+
+  function atualizarEnvios() {
+    const b = document.querySelector('[data-vx="envios"]');
+    if (b) void contarEnvios(b);
+    const lista = document.querySelector('[data-vx="lista-envios"]');
+    if (lista) void listarEnvios(lista);
+  }
+  window.addEventListener('vt-outbox-updated', atualizarEnvios);
+  window.addEventListener('auth-session-updated', () => {
+    if (telaAberta?.querySelector('[data-vx="lista-envios"]')) fecharTela();
+  });
+  window.addEventListener('active-cliente-updated', atualizarEnvios);
 
   // ── 4. Reiniciar o horário de início / descartar o rascunho ───────────────
   // O app congela o início no primeiro toque em qualquer campo e não oferece
@@ -2149,7 +2286,7 @@
     return '/historico?' + new URLSearchParams(dia ? { dataDe: dia, dataAte: dia, vx_ficha: v.id } : { vx_ficha: v.id });
   }
 
-  function detalhesVisita(visita) {
+  function detalhesVisita(visita, abrirHistorico = true) {
     const v = visita.bruto || {};
     const caixa = elemento('div', 'space-y-2 pt-1');
     caixa.dataset.vx = 'vis-detalhes';
@@ -2173,6 +2310,7 @@
       campos.push([meta.label || String(meta.id), textoCampoCustom(meta, v.customFields?.['custom_' + meta.id])]);
     }
     for (const [rotulo, valor] of campos) if (valor) caixa.append(linhaDetalhe(rotulo, valor));
+    if (!abrirHistorico) return caixa;
     if (v.totalFotos > 0) caixa.append(elemento('p', 'text-xs text-muted-foreground', v.totalFotos + (v.totalFotos === 1 ? ' foto' : ' fotos') + ' na ficha completa'));
     // Sem como abrir o detalhe nativo (zte) com segurança de dentro da Nova Visita: vai em nova aba.
     // Com o script do GLPI, vx_ficha abre a ficha; sem ele, o dia fica filtrado.
