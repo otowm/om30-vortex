@@ -18,6 +18,7 @@ Versão **1.8.2**. Os apontamentos do "Histórico desta unidade" (painel e faixa
 - **Resolver** no apontamento aberto registra a resolução (resolutividade, título opcional e descrição) vinculada a ele, como a tela Resoluções. Sem internet fica “pendente de envio” e é enviada uma única vez quando a conexão volta.
 - Guarda até 30 rascunhos por usuário durante 30 dias. Abra **Rascunhos** na home ou na nuvenzinha para retomar, ver fotos ou excluir.
 - Na Nova Visita, toque no **disquete ao lado de Avançar** para guardar a ficha neste aparelho e começar outra. Aguarde a nova ficha aparecer. Se a gravação completa não for confirmada, a ficha permanece aberta.
+- **Finalizar e Gerar PDF** coloca a visita na fila da nuvenzinha mesmo com internet. Acompanhe o envio ou tente novamente pela nuvem. Até a confirmação, a visita fica pendente no aparelho. O PDF fica disponível no Histórico após a confirmação.
 - Permite reiniciar o horário de início para agora, escolher outro horário (no dia de hoje, até a hora atual) e descartar o rascunho.
 - Em Agendar, abre o formulário de “Novo Agendamento” como modal, em vez de no fim da página. Esc ou um clique fora recarregam a página para fechar.
 - No bloco de fotos/evidências, **Ver fotos (N)** ao lado do título abre as fotos ampliadas. O X da miniatura e o **Remover** do visualizador pedem confirmação antes de excluir.

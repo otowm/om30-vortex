@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.8.3
+// @version      1.8.4
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.8.3';
+  const VERSAO = '1.8.4';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -479,6 +479,24 @@
     throw falha;
   }
 
+  // O app usa o mesmo POST para finalizar e para reenviar a fila. Só a primeira
+  // chamada após o toque deve cair no tratamento nativo de falha de rede (Oje).
+  let finalizacao = null;
+  window.addEventListener('click', (e) => {
+    if (!naVisita() || !e.target.closest?.('button[data-testid="button-finalizar"]')) return;
+    finalizacao = { id: lerRascunho()?.clientVisitId, em: Date.now() };
+  }, true);
+
+  function usarFilaNativa(corpo) {
+    if (!finalizacao || !naVisita() || Date.now() - finalizacao.em > 60000) return false;
+    let dados;
+    try { dados = JSON.parse(corpo); } catch { return false; }
+    if (!dados?.clientVisitId || (finalizacao.id && dados.clientVisitId !== finalizacao.id) ||
+        !Object.hasOwn(dados, 'npsRespondenteNome')) return false;
+    finalizacao = null;
+    return true;
+  }
+
   const redeOriginal = window.fetch;
   if (redeOriginal) window.fetch = async function (entrada, opcoes) {
     let url;
@@ -509,6 +527,11 @@
     // Ht passa JSON em init.body. O clone também cobre um Request com corpo.
     const corpo = envio && opcoes?.body == null && typeof entrada?.clone === 'function'
       ? entrada.clone().text().catch(() => '') : opcoes?.body;
+    if (envio && finalizacao && usarFilaNativa(await corpo)) {
+      // Não fabricar um HTTP 200: o próprio Vortex deve persistir fotos e
+      // assinaturas no outbox antes de comunicar a pendência e limpar a ficha.
+      throw new TypeError('Failed to fetch');
+    }
     const auth = metodo === 'GET' && url.pathname === '/api/auth/me';
     let resposta;
     if (auth) consultandoUsuario = true;
@@ -525,7 +548,10 @@
     if (envio && resposta.ok) {
       try {
         const id = JSON.parse(await corpo)?.clientVisitId;
-        if (id) void apagarCopia(id).catch(erroCopia);
+        const visita = await resposta.clone().json();
+        if (id && typeof visita?.id === 'string' && visita.id.trim() && !visita._queued) {
+          void apagarCopia(id).catch(erroCopia);
+        }
       } catch { /* POST sem clientVisitId */ }
     }
     if (auth) {
@@ -2577,6 +2603,7 @@
   }
 
   function mudouRota() {
+    finalizacao = null;
     novaAposSalvar = null;
     if (!naVisita()) formularioEscolhidoPara = null;
     fecharTela();
