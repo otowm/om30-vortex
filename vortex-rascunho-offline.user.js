@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.8.7
+// @version      1.8.8
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.8.7';
+  const VERSAO = '1.8.8';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -83,6 +83,9 @@
   let revisaoAtual = 0;
   let versaoLista = 0;
   const encerrados = new Set();
+  // A fila de put do app pode terminar depois da troca de rota. Até uma
+  // retomada explícita, a ficha arquivada não pode voltar a ser a ativa.
+  const arquivadosNestaAba = new Set();
 
   function lerJson(storage, chave) {
     try { return JSON.parse(getItem.call(storage, chave)); } catch { return null; }
@@ -131,6 +134,11 @@
   proto.setItem = function (chave, valor) {
     const rascunho = this === ss && chave === CHAVE;
     if (rascunho && congelado) return;
+    if (rascunho && arquivadosNestaAba.size) {
+      try {
+        if (arquivadosNestaAba.has(JSON.parse(valor)?.clientVisitId)) return;
+      } catch { /* valor não reconhecido: repassar ao navegador */ }
+    }
     const resultado = setItem.apply(this, arguments);
     if (rascunho || (this === ls && chave === ATIVO)) agendarInterface();
     return resultado;
@@ -246,7 +254,7 @@
   if (idb) {
     idb.put = function (registro, chave) {
       const rascunho = doApp(this);
-      if (rascunho && congelado) return this.getKey(chave);
+      if (rascunho && (congelado || arquivadosNestaAba.has(registro?.clientVisitId))) return this.getKey(chave);
       const entradaFila = this.transaction.db.name === 'vt-offline' && this.name === 'outbox' &&
         registro?.id && registro.body?.clientVisitId === registro.id && registro.attempts === 0;
       // O Vortex reconstrói o corpo depois da falha de rede. Corrigir antes
@@ -320,12 +328,16 @@
     const nome = [b.title, b.getAttribute('aria-label'), b.textContent].join(' ');
     const disquete = b.querySelector('svg.lucide-save, svg[data-lucide="save"]') &&
       /Avançar/i.test(b.parentElement?.textContent);
-    if (b.dataset.testid !== 'button-salvar-rascunho' && !/salvar rascunho/i.test(nome) && !disquete) {
+    if (b.dataset.testid !== 'button-salvar-rascunho' && !/salvar (?:como )?rascunho/i.test(nome) && !disquete) {
       novaAposSalvar = null;
       return;
     }
     const u = usuarioAtual();
-    if (!u || congelado) return;
+    if (congelado) return;
+    if (!u) {
+      aviso('Não consegui identificar sua sessão. A ficha continuará aberta neste aparelho.');
+      return;
+    }
     const pedido = { chave: chaveApp(u.id, escopoRascunho(u)), em: Date.now(), botao: b };
     novaAposSalvar = pedido;
     setTimeout(() => {
@@ -374,12 +386,14 @@
         await new Promise(ok => setTimeout(ok, 50));
         if (location.pathname !== '/') break;
         if (!pedido.botao.isConnected && document.querySelector(seletorMain)) {
+          arquivadosNestaAba.add(d.clientVisitId);
           congelado = false;
           history.replaceState(null, '', '/nova-visita');
           window.dispatchEvent(new PopStateEvent('popstate'));
           return;
         }
       }
+      if (!pedido.botao.isConnected) arquivadosNestaAba.add(d.clientVisitId);
       congelado = false;
       aviso('Rascunho guardado. Abra Nova Visita pelo menu.');
     } catch (erro) {
@@ -426,6 +440,7 @@
     }
     const registro = { ...escolhida, userId: usuario.id, clienteScope: escopo, salvoEm: new Date().toISOString() };
     await operar(db, 'drafts', 'readwrite', (store) => putNativo.call(store, registro, chave));
+    arquivadosNestaAba.delete(registro.clientVisitId);
     gravarSessao(registro);
     await guardar(registro).catch(erroCopia);
     location.assign('/nova-visita');
