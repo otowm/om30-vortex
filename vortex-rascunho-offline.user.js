@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vortex — rascunho persistente e offline
 // @namespace    otowm.vortex
-// @version      1.8.2
+// @version      1.8.3
 // @homepageURL  https://github.com/otowm/om30-vortex
 // @updateURL    https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
 // @downloadURL  https://raw.githubusercontent.com/otowm/om30-vortex/main/vortex-rascunho-offline.user.js
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '1.8.2';
+  const VERSAO = '1.8.3';
 
   // ── 0. /login → /acesso/<cliente> ────────────────────────────────────────
   // Usuários de cliente não conseguem entrar pelo /login (só o admin da
@@ -258,7 +258,15 @@
           }
           agendarInterface();
         }
-        void guardar(copia).catch(erroCopia);
+        const gravacao = guardar(copia);
+        void gravacao.catch(erroCopia);
+        const pedido = novaAposSalvar;
+        if (pedido && pedido.chave === chave && dataSalva(copia) >= pedido.em) {
+          const revisao = revisaoAtual;
+          this.transaction.addEventListener('complete', () => {
+            void abrirProxima(pedido, copia, revisao, gravacao);
+          }, { once: true });
+        }
       }
       // Em falha de rede, k6e grava no outbox antes de devolver _queued ao app.
       if (this.transaction.db.name === 'vt-offline' && this.name === 'outbox' &&
@@ -292,6 +300,86 @@
       }
       return req;
     };
+  }
+
+  // Deixa o clique chegar ao app: só o put nativo traz a ficha inteira, inclusive fotos.
+  let novaAposSalvar = null;
+  window.addEventListener('click', (e) => {
+    if (!naVisita()) return;
+    const b = e.target.closest?.('button');
+    if (!b) return;
+    const nome = [b.title, b.getAttribute('aria-label'), b.textContent].join(' ');
+    const disquete = b.querySelector('svg.lucide-save, svg[data-lucide="save"]') &&
+      /Avançar/i.test(b.parentElement?.textContent);
+    if (b.dataset.testid !== 'button-salvar-rascunho' && !/salvar rascunho/i.test(nome) && !disquete) {
+      novaAposSalvar = null;
+      return;
+    }
+    const u = usuarioAtual();
+    if (!u || congelado) return;
+    const pedido = { chave: chaveApp(u.id, escopoRascunho(u)), em: Date.now(), botao: b };
+    novaAposSalvar = pedido;
+    setTimeout(() => {
+      if (novaAposSalvar !== pedido) return;
+      novaAposSalvar = null;
+      aviso('Não consegui confirmar o rascunho completo. A ficha continua aberta.');
+    }, 8000);
+  }, true);
+  window.addEventListener('input', () => { novaAposSalvar = null; }, true);
+
+  async function abrirProxima(pedido, d, revisao, gravacao) {
+    const valido = () => {
+      const u = usuarioAtual();
+      const sessao = lerSessao();
+      return novaAposSalvar === pedido && !congelado && naVisita() && revisao === revisaoAtual &&
+        u && pedido.chave === chaveApp(u.id, escopoRascunho(u)) &&
+        pedido.chave === chaveApp(d.userId, d.clienteScope) && !encerrados.has(d.clientVisitId) &&
+        (!sessao || (sessao.clientVisitId === d.clientVisitId && dataSalva(sessao) <= dataSalva(d)));
+    };
+    if (!valido()) return;
+    let removendo = false;
+    try {
+      await gravacao;
+      const copia = await operar(await bancoCopias(), 'drafts', 'readonly', s => s.get(d.clientVisitId));
+      const db = await bancoApp();
+      if (!valido() || copia?.salvoEm !== dataSalva(d) || copia.userId !== String(d.userId)) return;
+      await operar(db, 'drafts', 'readwrite', store => {
+        const req = store.get(pedido.chave);
+        req.onsuccess = () => {
+          const atual = req.result;
+          if (!valido() || atual?.clientVisitId !== d.clientVisitId || atual.salvoEm !== d.salvoEm) return;
+          removendo = congelado = true;
+          novaAposSalvar = null;
+          apagarNativo.call(store, pedido.chave);
+        };
+      });
+      if (!removendo) return;
+      gravarSessao(null);
+      capturado = null;
+      revisaoAtual++;
+      mudouLista();
+      // Desmonta a ficha pelo roteador da SPA, sem pedir HTML ao servidor.
+      history.replaceState(null, '', '/');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      for (let i = 0; i < 40; i++) {
+        await new Promise(ok => setTimeout(ok, 50));
+        if (location.pathname !== '/') break;
+        if (!pedido.botao.isConnected && document.querySelector(seletorMain)) {
+          congelado = false;
+          history.replaceState(null, '', '/nova-visita');
+          window.dispatchEvent(new PopStateEvent('popstate'));
+          return;
+        }
+      }
+      congelado = false;
+      aviso('Rascunho guardado. Abra Nova Visita pelo menu.');
+    } catch (erro) {
+      if (!removendo && pedido !== novaAposSalvar) return;
+      congelado = false;
+      novaAposSalvar = null;
+      erroCopia(erro);
+      aviso('Não consegui abrir outra ficha. Confira Rascunhos antes de sair.');
+    }
   }
 
   async function migrar() {
@@ -2489,6 +2577,7 @@
   }
 
   function mudouRota() {
+    novaAposSalvar = null;
     if (!naVisita()) formularioEscolhidoPara = null;
     fecharTela();
     fecharConfirmacao();
